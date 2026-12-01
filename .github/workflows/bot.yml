@@ -3,7 +3,7 @@ name: WhatsApp Media Bot
 on:
   workflow_dispatch:
   schedule:
-    - cron: '0 */12 * * *'
+    - cron: '0 */4 * * *'
 
 concurrency:
   group: whatsapp-bot-singleton
@@ -21,6 +21,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -48,13 +50,13 @@ jobs:
             echo "Session restored successfully."
           fi
 
-      - name: Run WhatsApp Bot (24/7 Auto-Renew)
+      - name: Run WhatsApp Bot (24/7 Permanent)
         env:
           PHONE_NUMBER: ${{ secrets.PHONE_NUMBER }}
           SESSION_KEY: ${{ secrets.SESSION_KEY }}
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
         run: |
           if [ -n "$YT_COOKIES" ]; then
             printf "%s\n" "$YT_COOKIES" > /tmp/cookies.txt
@@ -67,21 +69,24 @@ jobs:
               tar -czf auth.tar.gz /app/auth
               openssl enc -aes-256-cbc -salt -pbkdf2 -in auth.tar.gz -out auth.enc -pass env:SESSION_KEY
               rm -f auth.tar.gz
-              git checkout -- package.json package-lock.json 2>/dev/null || true
+              git fetch origin main || true
+              git reset --soft origin/main || true
+              git reset HEAD . 2>/dev/null || true
               git add auth.enc
               if ! git diff --cached --quiet; then
-                git commit -m "Sync WhatsApp session"
-                git pull --rebase || true
-                git push || true
+                git commit -m "Sync WhatsApp session and data"
+                git push origin main || true
               fi
             fi
           }
+
+          trap save_session EXIT
 
           (
             sleep 25
             save_session
             while true; do
-              sleep 1200
+              sleep 300
               save_session
             done
           ) &
@@ -89,7 +94,6 @@ jobs:
 
           timeout 19200 node index.js || true
           kill $WATCHER_PID 2>/dev/null || true
-
           save_session
 
           gh workflow run bot.yml --repo ${{ github.repository }} || true
