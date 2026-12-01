@@ -9,38 +9,61 @@ const pino = require('pino');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { execFile } = require('child_process');
 const { pipeline } = require('stream/promises');
 const { Readable } = require('stream');
 
+// منع انهيار العملية عند أي خطأ شبكة عابر
+process.on('uncaughtException', (err) => console.error('[UNCAUGHT]', err.message));
+process.on('unhandledRejection', (err) => console.error('[UNHANDLED]', err?.message || err));
+
 const PORT = process.env.PORT || 7860;
 http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-  res.end('WhatsApp Media Bridge is Running!');
+  res.end('WhatsApp AI & YouTube Bridge is Running 24/7!');
 }).listen(PORT, () => console.log('Server listening on port', PORT));
 
-const CACHE_FILE = '/app/auth/search_cache.json';
+const AUTH_DIR = '/app/auth';
+const CACHE_FILE = `${AUTH_DIR}/search_cache.json`;
+const SUBS_FILE = `${AUTH_DIR}/subscriptions.json`;
+const INTERESTS_FILE = `${AUTH_DIR}/interests.json`;
+
 const sentByBot = new Set();
 let searchSessionKeys = [];
 let activeSock = null;
+let selfChatJid = '';
+let lastNotifiedItem = null;
 
-function loadSearchCache() {
+function readJson(filePath, fallback) {
   try {
-    if (fs.existsSync(CACHE_FILE)) {
-      return JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8'));
+    if (fs.existsSync(filePath)) {
+      return JSON.parse(fs.readFileSync(filePath, 'utf8'));
     }
   } catch (_) {}
-  return { results: [], page: 0, query: '' };
+  return fallback;
 }
 
-function saveSearchCache(data) {
+function writeJson(filePath, data) {
   try {
-    fs.mkdirSync(path.dirname(CACHE_FILE), { recursive: true });
-    fs.writeFileSync(CACHE_FILE, JSON.stringify(data));
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, JSON.stringify(data, null, 2));
   } catch (_) {}
 }
 
-let searchCache = loadSearchCache();
+let searchCache = readJson(CACHE_FILE, { results: [], page: 0, query: '', mode: 'search' });
+let subscriptions = readJson(SUBS_FILE, []);
+let userInterests = readJson(INTERESTS_FILE, { topics: [], channels: [], history: [] });
+
+function recordInterest(title, channel = '') {
+  if (title) {
+    userInterests.history = [title, ...userInterests.history.filter((t) => t !== title)].slice(0, 20);
+  }
+  if (channel) {
+    userInterests.channels = [channel, ...userInterests.channels.filter((c) => c !== channel)].slice(0, 15);
+  }
+  writeJson(INTERESTS_FILE, userInterests);
+}
 
 const HAS_COOKIES = fs.existsSync('/tmp/cookies.txt');
 const BASE_YTDLP_ARGS = [
@@ -56,7 +79,7 @@ const BASE_YTDLP_ARGS = [
 
 function execCmd(bin, args, timeoutMs = 1000 * 60 * 8) {
   return new Promise((resolve, reject) => {
-    execFile(bin, args, { maxBuffer: 1024 * 1024 * 30, timeout: timeoutMs }, (err, stdout, stderr) => {
+    execFile(bin, args, { maxBuffer: 1024 * 1024 * 35, timeout: timeoutMs }, (err, stdout, stderr) => {
       if (err) {
         const cleanErr = (stderr || err.message || '')
           .split('\n')
@@ -75,8 +98,8 @@ function runYtDlp(args, { useCookies = true, extraArgs = [], timeoutMs = 1000 * 
   return execCmd('yt-dlp', [...BASE_YTDLP_ARGS, ...cookieArgs, ...extraArgs, ...args], timeoutMs);
 }
 
-// الاتصال بـ Gemini كمساعد ومصلح ذكي أثناء التشغيل
-async function askGemini(prompt, { jsonMode = false, timeoutMs = 12000 } = {}) {
+// الاتصال بـ Gemini كمساعد ذكي شامل ومصلح تلقائي
+async function askGemini(prompt, { jsonMode = false, timeoutMs = 15000 } = {}) {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) return null;
 
@@ -85,7 +108,7 @@ async function askGemini(prompt, { jsonMode = false, timeoutMs = 12000 } = {}) {
     const body = {
       contents: [{ parts: [{ text: prompt }] }],
       generationConfig: {
-        temperature: 0.2,
+        temperature: 0.3,
         ...(jsonMode ? { responseMimeType: 'application/json' } : {})
       }
     };
@@ -99,14 +122,12 @@ async function askGemini(prompt, { jsonMode = false, timeoutMs = 12000 } = {}) {
 
     if (!res.ok) return null;
     const data = await res.json();
-    const out = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    return out.trim() || null;
+    return (data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim() || null;
   } catch (_) {
     return null;
   }
 }
 
-// جلب اقتراحات يوتيوب التلقائية (يحل مشكلة البحث بحرف واحد أو الكلمات الناقصة)
 async function getYouTubeSuggestions(query) {
   try {
     const url = `https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q=${encodeURIComponent(query)}`;
@@ -119,7 +140,6 @@ async function getYouTubeSuggestions(query) {
   }
 }
 
-// سحب الملفات المباشرة أو الروابط العامة مع التحقق من نوع المحتوى
 async function downloadDirectFile(url, destPath) {
   const res = await fetch(url, {
     redirect: 'follow',
@@ -129,12 +149,8 @@ async function downloadDirectFile(url, destPath) {
     signal: AbortSignal.timeout(1000 * 60 * 6)
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
-
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
-  if (contentType.includes('text/html')) {
-    throw new Error('HTML_PAGE');
-  }
-
+  if (contentType.includes('text/html')) throw new Error('HTML_PAGE');
   const fileStream = fs.createWriteStream(destPath);
   await pipeline(Readable.fromWeb(res.body), fileStream);
 }
@@ -158,6 +174,44 @@ function formatDuration(sec) {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
+function formatViews(num) {
+  if (!num || isNaN(num)) return '';
+  const n = Number(num);
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n);
+}
+
+// حساب وقت نزول الفيديو في يوتيوب بصيغة عربية واضحة
+function formatRelativeUploadTime(v) {
+  let uploadMs = 0;
+  if (v.timestamp && !isNaN(v.timestamp)) {
+    uploadMs = Number(v.timestamp) * 1000;
+  } else if (v.release_timestamp && !isNaN(v.release_timestamp)) {
+    uploadMs = Number(v.release_timestamp) * 1000;
+  } else if (v.upload_date && /^\d{8}$/.test(String(v.upload_date))) {
+    const s = String(v.upload_date);
+    uploadMs = Date.UTC(Number(s.slice(0, 4)), Number(s.slice(4, 6)) - 1, Number(s.slice(6, 8)));
+  } else if (v.published) {
+    const parsed = Date.parse(v.published);
+    if (!isNaN(parsed)) uploadMs = parsed;
+  }
+
+  if (!uploadMs) return 'غير محدد';
+  const diffSec = Math.max(0, Math.floor((Date.now() - uploadMs) / 1000));
+  const mins = Math.floor(diffSec / 60);
+  const hours = Math.floor(diffSec / 3600);
+  const days = Math.floor(diffSec / 86400);
+  const months = Math.floor(days / 30);
+  const years = Math.floor(days / 365);
+
+  if (mins < 60) return `قبل ${Math.max(1, mins)} دقيقة`;
+  if (hours < 24) return hours === 1 ? 'قبل ساعة' : hours === 2 ? 'قبل ساعتين' : `قبل ${hours} ساعات`;
+  if (days < 30) return days === 1 ? 'قبل يوم' : days === 2 ? 'قبل يومين' : `قبل ${days} أيام`;
+  if (months < 12) return months === 1 ? 'قبل شهر' : months === 2 ? 'قبل شهرين' : `قبل ${months} أشهر`;
+  return years === 1 ? 'قبل سنة' : years === 2 ? 'قبل سنتين' : `قبل ${years} سنوات`;
+}
+
 async function getVideoDurationSec(filePath) {
   try {
     const out = await execCmd('ffprobe', [
@@ -172,7 +226,6 @@ async function getVideoDurationSec(filePath) {
   }
 }
 
-// تقسيم الفيديو بدقة إلى أجزاء كل جزء 30 دقيقة بالضبط (1800 ثانية)
 async function splitVideoFile(inputPath, segmentSec, idPrefix) {
   const pattern = `/tmp/part_${idPrefix}_%03d.mp4`;
   await execCmd('ffmpeg', [
@@ -191,95 +244,6 @@ async function splitVideoFile(inputPath, segmentSec, idPrefix) {
     .filter((f) => f.startsWith(`part_${idPrefix}_`) && f.endsWith('.mp4'))
     .sort()
     .map((f) => `/tmp/${f}`);
-}
-
-async function buildThumbnailGrid(items, startNumber, outGridPath) {
-  const tempTiles = [];
-  try {
-    const count = Math.min(items.length, 6);
-    if (count === 0) return false;
-
-    await Promise.all(
-      Array.from({ length: 6 }).map(async (_, idx) => {
-        const tilePath = `/tmp/tile_${Date.now()}_${idx}.jpg`;
-        tempTiles.push(tilePath);
-
-        if (idx < count && items[idx]?.id) {
-          const thumbUrl = `https://i.ytimg.com/vi/${items[idx].id}/mqdefault.jpg`;
-          try {
-            const res = await fetch(thumbUrl, { signal: AbortSignal.timeout(4500) });
-            if (res.ok) {
-              const buf = Buffer.from(await res.arrayBuffer());
-              if (buf.length > 500) {
-                fs.writeFileSync(tilePath, buf);
-                return;
-              }
-            }
-          } catch (_) {}
-        }
-        await execCmd('ffmpeg', [
-          '-y', '-f', 'lavfi', '-i', 'color=c=0x161b22:s=320x180:d=1',
-          '-frames:v', '1', tilePath
-        ], 10000);
-      })
-    );
-
-    const rows = count <= 2 ? 1 : count <= 4 ? 2 : 3;
-    const totalSlots = rows * 2;
-    const inputs = [];
-    const filterParts = [];
-    const layoutCoords = [];
-
-    for (let i = 0; i < totalSlots; i++) {
-      inputs.push('-i', tempTiles[i]);
-      const col = i % 2;
-      const row = Math.floor(i / 2);
-      layoutCoords.push(`${col * 320}_${row * 180}`);
-
-      if (i < count) {
-        const label = startNumber + i;
-        filterParts.push(
-          `[${i}:v]scale=320:180:force_original_aspect_ratio=increase,crop=320:180,` +
-          `drawbox=x=8:y=8:w=42:h=34:color=black@0.8:t=fill,` +
-          `drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:text='${label}':fontcolor=white:fontsize=22:x=21:y=14[v${i}]`
-        );
-      } else {
-        filterParts.push(`[${i}:v]scale=320:180[v${i}]`);
-      }
-    }
-
-    const stackInputs = Array.from({ length: totalSlots }, (_, i) => `[v${i}]`).join('');
-    filterParts.push(`${stackInputs}xstack=inputs=${totalSlots}:layout=${layoutCoords.join('|')}[out]`);
-
-    try {
-      await execCmd('ffmpeg', [
-        '-y', ...inputs,
-        '-filter_complex', filterParts.join(';'),
-        '-map', '[out]',
-        '-q:v', '3',
-        outGridPath
-      ], 15000);
-    } catch (_) {
-      const simpleParts = [];
-      for (let i = 0; i < totalSlots; i++) {
-        simpleParts.push(`[${i}:v]scale=320:180:force_original_aspect_ratio=increase,crop=320:180[v${i}]`);
-      }
-      simpleParts.push(`${stackInputs}xstack=inputs=${totalSlots}:layout=${layoutCoords.join('|')}[out]`);
-      await execCmd('ffmpeg', [
-        '-y', ...inputs,
-        '-filter_complex', simpleParts.join(';'),
-        '-map', '[out]',
-        '-q:v', '3',
-        outGridPath
-      ], 15000);
-    }
-
-    return fs.existsSync(outGridPath) && fs.statSync(outGridPath).size > 1000;
-  } catch (_) {
-    return false;
-  } finally {
-    cleanup(tempTiles);
-  }
 }
 
 function parseModifiers(rawMod) {
@@ -306,33 +270,65 @@ function parseModifiers(rawMod) {
   return { quality, splitMode };
 }
 
-// بحث متعدد المراحل (يحل مشكلة الكلمات الناقصة والأخطاء الإملائية والحرف الواحد)
-async function smartYouTubeSearch(rawQuery) {
-  const parseRawList = (raw) => {
-    const seenIds = new Set();
+function mapVideoItem(v) {
+  return {
+    id: v.id,
+    title: v.title,
+    duration: v.duration || 0,
+    uploader: v.uploader || v.channel || 'YouTube',
+    channelId: v.channel_id || '',
+    timestamp: v.timestamp || v.release_timestamp || 0,
+    upload_date: v.upload_date || '',
+    published: v.published || '',
+    viewCount: v.view_count || 0
+  };
+}
+
+// استخراج تفاصيل الفيديوهات شاملةً وقت النشر وعدد المشاهدات ومعرف القناة
+async function fetchYouTubeEntries(ytTarget, limit = 10) {
+  const parseLines = (raw) => {
+    const seen = new Set();
     return raw
       .trim()
       .split('\n')
       .map((line) => { try { return JSON.parse(line); } catch (_) { return null; } })
       .filter((v) => {
         if (!v || !v.id || v.id.length !== 11 || !v.title) return false;
-        if (seenIds.has(v.id)) return false;
-        seenIds.add(v.id);
+        if (seen.has(v.id)) return false;
+        seen.add(v.id);
         return true;
       })
-      .slice(0, 12)
-      .map((v) => ({
-        id: v.id,
-        title: v.title,
-        duration: v.duration || 0,
-        uploader: v.uploader || v.channel || ''
-      }));
+      .slice(0, limit)
+      .map(mapVideoItem);
   };
 
+  // المحاولة 1: بيانات كاملة (تشمل وقت النشر الدقيق والمشاهدات ومعرف القناة)
+  try {
+    const raw = await runYtDlp([
+      ytTarget,
+      '--dump-json',
+      '--no-download',
+      '--ignore-errors',
+      '--extractor-args', 'youtube:player_skip=webpage,configs,js;skip=hls,dash'
+    ], { timeoutMs: 22000 });
+    const items = parseLines(raw);
+    if (items.length > 0) return items;
+  } catch (_) {}
+
+  // المحاولة 2: استخراج سريع كخطة بديلة
+  const rawFlat = await runYtDlp([
+    ytTarget,
+    '--dump-json',
+    '--flat-playlist',
+    '--ignore-errors'
+  ], { timeoutMs: 25000 });
+  return parseLines(rawFlat);
+}
+
+async function smartYouTubeSearch(rawQuery) {
   let usedQuery = rawQuery.trim();
   let correctionNote = '';
 
-  // إذا كان البحث حرفاً واحداً أو حرفين، نوسعه أولاً عبر اقتراحات يوتيوب
   if (usedQuery.length <= 2) {
     const suggestions = await getYouTubeSuggestions(usedQuery);
     if (suggestions.length > 0) {
@@ -342,18 +338,15 @@ async function smartYouTubeSearch(rawQuery) {
   }
 
   try {
-    const raw = await runYtDlp([`ytsearch15:${usedQuery}`, '--dump-json', '--flat-playlist'], { timeoutMs: 28000 });
-    const items = parseRawList(raw);
+    const items = await fetchYouTubeEntries(`ytsearch10:${usedQuery}`, 10);
     if (items.length > 0) return { items, usedQuery, correctionNote };
   } catch (_) {}
 
-  // المرحلة 2: تجربة اقتراحات يوتيوب التلقائية عند عدم ظهور نتائج
   const suggestions = await getYouTubeSuggestions(rawQuery);
   for (const sug of suggestions.slice(0, 2)) {
     if (sug.toLowerCase() === usedQuery.toLowerCase()) continue;
     try {
-      const raw = await runYtDlp([`ytsearch15:${sug}`, '--dump-json', '--flat-playlist'], { timeoutMs: 25000 });
-      const items = parseRawList(raw);
+      const items = await fetchYouTubeEntries(`ytsearch10:${sug}`, 10);
       if (items.length > 0) {
         return {
           items,
@@ -364,21 +357,19 @@ async function smartYouTubeSearch(rawQuery) {
     } catch (_) {}
   }
 
-  // المرحلة 3: تصحيح الإملاء أو تخمين الاسم الصحيح عبر Gemini
   const fixedQuery = await askGemini(
-    `المستخدم بحث في يوتيوب عن العبارة التالية ولم تظهر نتائج (قد تحتوي خطأ إملائياً أو اختصاراً): "${rawQuery}".\n` +
+    `المستخدم بحث في يوتيوب عن العبارة التالية ولم تظهر نتائج: "${rawQuery}".\n` +
     `اكتب فقط عبارة البحث الصحيحة والأكثر شهرة في يوتيوب بدون أي شرح أو علامات اقتباس.`
   );
 
   if (fixedQuery && fixedQuery.toLowerCase() !== usedQuery.toLowerCase()) {
     try {
-      const raw = await runYtDlp([`ytsearch15:${fixedQuery}`, '--dump-json', '--flat-playlist'], { timeoutMs: 25000 });
-      const items = parseRawList(raw);
+      const items = await fetchYouTubeEntries(`ytsearch10:${fixedQuery}`, 10);
       if (items.length > 0) {
         return {
           items,
           usedQuery: fixedQuery,
-          correctionNote: `🤖 تم تصحيح عبارة البحث تلقائياً إلى: *${fixedQuery}*`
+          correctionNote: `🤖 تم تصحيح البحث تلقائياً إلى: *${fixedQuery}*`
         };
       }
     } catch (_) {}
@@ -387,8 +378,211 @@ async function smartYouTubeSearch(rawQuery) {
   return { items: [], usedQuery, correctionNote: '' };
 }
 
+// الاشتراك الحقيقي في قناة يوتيوب عبر الكوكيز + حفظها لنظام الإشعارات
+async function subscribeRealYouTubeAccount(channelId) {
+  if (!HAS_COOKIES || !channelId) return false;
+  try {
+    const cookieLines = fs.readFileSync('/tmp/cookies.txt', 'utf8').split('\n');
+    const cookiePairs = [];
+    let sapisid = '';
+
+    for (const line of cookieLines) {
+      if (!line || line.startsWith('#')) continue;
+      const parts = line.split('\t');
+      if (parts.length >= 7 && parts[0].includes('youtube.com')) {
+        const name = parts[5].trim();
+        const val = parts[6].trim();
+        cookiePairs.push(`${name}=${val}`);
+        if (name === 'SAPISID' || name === '__Secure-3PAPISID') sapisid = val;
+      }
+    }
+
+    if (!sapisid || cookiePairs.length === 0) return false;
+
+    const ts = Math.floor(Date.now() / 1000);
+    const origin = 'https://www.youtube.com';
+    const hash = crypto.createHash('sha1').update(`${ts} ${sapisid} ${origin}`).digest('hex');
+
+    const res = await fetch('https://www.youtube.com/youtubei/v1/subscription/subscribe?prettyPrint=false', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Cookie': cookiePairs.join('; '),
+        'Authorization': `SAPISIDHASH ${ts}_${hash}`,
+        'Origin': origin,
+        'X-Origin': origin,
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+      },
+      body: JSON.stringify({
+        context: {
+          client: { clientName: 'WEB', clientVersion: '2.20261101.00.00' }
+        },
+        channelIds: [channelId]
+      }),
+      signal: AbortSignal.timeout(10000)
+    });
+
+    return res.ok;
+  } catch (_) {
+    return false;
+  }
+}
+
+// قراءة خلاصة RSS الرسمية للقناة للتحقق من الحلقات والفيديوهات الجديدة
+async function fetchChannelRssVideos(channelId) {
+  try {
+    const rssUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`;
+    const res = await fetch(rssUrl, { signal: AbortSignal.timeout(10000) });
+    if (!res.ok) return [];
+    const xml = await res.text();
+
+    const entries = [];
+    const entryMatches = xml.match(/<entry>[\s\S]*?<\/entry>/g) || [];
+    for (const block of entryMatches) {
+      const idMatch = block.match(/<yt:videoId>([^<]+)<\/yt:videoId>/);
+      const titleMatch = block.match(/<title>([^<]+)<\/title>/);
+      const pubMatch = block.match(/<published>([^<]+)<\/published>/);
+      const authorMatch = block.match(/<name>([^<]+)<\/name>/);
+      if (idMatch) {
+        entries.push({
+          id: idMatch[1].trim(),
+          title: (titleMatch?.[1] || 'فيديو جديد').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'"),
+          published: pubMatch?.[1] || '',
+          uploader: authorMatch?.[1] || ''
+        });
+      }
+    }
+    return entries;
+  } catch (_) {
+    return [];
+  }
+}
+
+// فحص جميع القنوات المشترك بها وإرسال إشعار بدون تحميل الفيديو
+async function checkSubscriptionsForNewVideos(manualCheck = false) {
+  if (!activeSock || !selfChatJid || subscriptions.length === 0) return 0;
+
+  let newCount = 0;
+  for (const sub of subscriptions) {
+    const videos = await fetchChannelRssVideos(sub.channelId);
+    if (!videos.length) continue;
+
+    const latest = videos[0];
+    if (!sub.lastVideoId) {
+      sub.lastVideoId = latest.id;
+      writeJson(SUBS_FILE, subscriptions);
+      continue;
+    }
+
+    if (latest.id !== sub.lastVideoId) {
+      sub.lastVideoId = latest.id;
+      writeJson(SUBS_FILE, subscriptions);
+      newCount++;
+
+      lastNotifiedItem = {
+        id: latest.id,
+        title: latest.title,
+        uploader: sub.channelName || latest.uploader,
+        published: latest.published
+      };
+
+      // إضافته لأعلى قائمة البحث ليسهل تحميله بالرقم 1 فوراً
+      searchCache.results = [mapVideoItem(lastNotifiedItem), ...searchCache.results.filter((x) => x.id !== latest.id)].slice(0, 12);
+      writeJson(CACHE_FILE, searchCache);
+
+      const caption =
+        `🔔 *إشعار حلقة / فيديو جديد!*\n` +
+        `📺 القناة: *${sub.channelName || latest.uploader}*\n` +
+        `🎬 العنوان: *${latest.title}*\n` +
+        `🕒 النشر: ${formatRelativeUploadTime(latest)}\n` +
+        `━━━━━━━━━━━━━━\n` +
+        `⚡ إذا أردت تحميله الآن أرسل:\n` +
+        `• *1* (فيديو 480p) • *1ع* (720p) • *1ص* (صوت)`;
+
+      try {
+        const sent = await activeSock.sendMessage(selfChatJid, {
+          image: { url: `https://i.ytimg.com/vi/${latest.id}/hqdefault.jpg` },
+          caption
+        });
+        if (sent?.key?.id) sentByBot.add(sent.key.id);
+      } catch (_) {
+        const sent = await activeSock.sendMessage(selfChatJid, { text: caption });
+        if (sent?.key?.id) sentByBot.add(sent.key.id);
+      }
+    }
+  }
+
+  if (manualCheck && newCount === 0 && activeSock && selfChatJid) {
+    const sent = await activeSock.sendMessage(selfChatJid, {
+      text: `✅ تم فحص *${subscriptions.length}* قناة مشترك بها، لا توجد حلقات جديدة حالياً.`
+    });
+    if (sent?.key?.id) sentByBot.add(sent.key.id);
+  }
+
+  return newCount;
+}
+
+// بناء مقترحات شبيهة بخوارزمية الصفحة الرئيسية في يوتيوب
+async function buildYouTubeRecommendations() {
+  const collected = [];
+  const seen = new Set();
+
+  const addUnique = (list) => {
+    for (const item of list) {
+      if (item?.id && !seen.has(item.id)) {
+        seen.add(item.id);
+        collected.push(item);
+      }
+    }
+  };
+
+  // 1. سحب مقترحات الصفحة الرئيسية الحقيقية لحسابك في يوتيوب
+  if (HAS_COOKIES) {
+    try {
+      const homeItems = await fetchYouTubeEntries('https://www.youtube.com', 8);
+      addUnique(homeItems);
+    } catch (_) {}
+  }
+
+  // 2. جلب أحدث الفيديوهات من القنوات التي اشتركت بها
+  for (const sub of subscriptions.slice(0, 4)) {
+    const rssVids = await fetchChannelRssVideos(sub.channelId);
+    addUnique(rssVids.slice(0, 2).map((v) => mapVideoItem({ ...v, uploader: sub.channelName, channel_id: sub.channelId })));
+  }
+
+  // 3. توليد مقترحات مخصصة بناءً على سجل مشاهداتك واهتماماتك عبر Gemini
+  const seedTopics = [...userInterests.history.slice(0, 6), ...userInterests.channels.slice(0, 4)];
+  if (seedTopics.length > 0) {
+    const aiQueriesRaw = await askGemini(
+      `بناءً على اهتمامات المستخدم التالية في يوتيوب: ${seedTopics.join(' | ')}\n` +
+      `اقترح 2 عبارات بحث قصيرة لاكتشاف فيديوهات أو حلقات جديدة وممتعة تناسب ذوقه بالضبط.\n` +
+      `أرجع النتيجة بصيغة JSON مصفوفة نصوص فقط مثل: ["عبارة 1", "عبارة 2"]`,
+      { jsonMode: true, timeoutMs: 8000 }
+    );
+    if (aiQueriesRaw) {
+      try {
+        const queries = JSON.parse(aiQueriesRaw);
+        for (const q of queries.slice(0, 2)) {
+          const items = await fetchYouTubeEntries(`ytsearch4:${q}`, 4);
+          addUnique(items);
+        }
+      } catch (_) {}
+    }
+  }
+
+  // إذا كان الحساب جديداً تماماً ولا توجد اهتمامات بعد، نجلب أحدث الفيديوهات الرائجة
+  if (collected.length < 4) {
+    const fallbackItems = await fetchYouTubeEntries('ytsearch8:أحدث فيديوهات يوتيوب العراق والعرب', 8);
+    addUnique(fallbackItems);
+  }
+
+  return collected.slice(0, 12);
+}
+
+let rssTimerStarted = false;
+
 async function startBot() {
-  const { state, saveCreds } = await useMultiFileAuthState('/app/auth');
+  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   const { version } = await fetchLatestBaileysVersion();
 
   const sock = makeWASocket({
@@ -421,7 +615,15 @@ async function startBot() {
   sock.ev.on('connection.update', ({ connection, lastDisconnect }) => {
     if (connection === 'open') {
       activeSock = sock;
-      console.log('Connected to WhatsApp successfully!');
+      const myNum = (sock.user?.id || state.creds?.me?.id || '').split(':')[0].split('@')[0];
+      if (myNum) selfChatJid = `${myNum}@s.whatsapp.net`;
+      console.log('Connected to WhatsApp successfully! Self JID:', selfChatJid);
+
+      if (!rssTimerStarted) {
+        rssTimerStarted = true;
+        setTimeout(() => checkSubscriptionsForNewVideos(false), 30000);
+        setInterval(() => checkSubscriptionsForNewVideos(false), 10 * 60 * 1000);
+      }
     } else if (connection === 'close') {
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       if (statusCode === DisconnectReason.connectionReplaced) {
@@ -461,6 +663,7 @@ async function startBot() {
       (myLid && remoteId === myLid);
 
     if (!isSelfChat) return;
+    selfChatJid = remoteJid;
 
     const text = (
       msg.message.conversation ||
@@ -471,7 +674,7 @@ async function startBot() {
     ).trim();
 
     if (!text) return;
-    if (/^(⏳|🔍|🔎|📥|✅|❌|🎬|✂️|🧹|🟢|🤖|💡|\*1\.\*|\*7\.\*|رقم غير موجود|لم يتم العثور|لا توجد نتائج|قائمة البحث فارغة|وصلت إلى نهاية)/.test(text)) return;
+    if (/^(⏳|🔍|🔎|📥|✅|❌|🎬|✂️|🧹|🟢|🤖|💡|🔔|📋|👍|📺|\*1\.\*|\*6\.\*|رقم غير موجود|لم يتم العثور|لا توجد نتائج|قائمة البحث فارغة|وصلت إلى نهاية)/.test(text)) return;
 
     console.log('[CMD]', text.slice(0, 70));
 
@@ -490,7 +693,7 @@ async function startBot() {
       for (const k of keys) {
         try {
           await targetSock.sendMessage(remoteJid, { delete: k });
-          await new Promise((r) => setTimeout(r, 120));
+          await new Promise((r) => setTimeout(r, 150));
         } catch (_) {}
       }
     };
@@ -501,21 +704,66 @@ async function startBot() {
       if (toDelete.length > 0) await deleteKeys(toDelete);
     };
 
-    const sendMedia = async (url, { quality = '480', splitMode = 'auto' } = {}, customTitle = '', triggerMsgKey = null) => {
+    // عرض كل فيديو برسالة مستقلة: صورته بالأعلى وتحتها معلوماته الكاملة
+    const showVideoCardsPage = async (pageIndex) => {
+      const perPage = 5;
+      const start = pageIndex * perPage;
+      const slice = searchCache.results.slice(start, start + perPage);
+
+      if (!slice.length) {
+        return reply({ text: 'لا توجد نتائج إضافية حالياً.' }, true);
+      }
+
+      for (let i = 0; i < slice.length; i++) {
+        const v = slice[i];
+        const num = start + i + 1;
+        const viewsText = formatViews(v.viewCount) ? `  |  👁 ${formatViews(v.viewCount)}` : '';
+        const cardCaption =
+          `*${num}.* ${v.title}\n` +
+          `📺 ${v.uploader || 'YouTube'}\n` +
+          `⏱ ${formatDuration(v.duration)}  |  📅 ${formatRelativeUploadTime(v)}${viewsText}\n` +
+          `⚡ *${num}* فيديو • *${num}ع* HD • *${num}ف* 1080 • *${num}ص* صوت`;
+
+        try {
+          await reply({
+            image: { url: `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg` },
+            caption: cardCaption
+          }, true);
+        } catch (_) {
+          await reply({ text: cardCaption }, true);
+        }
+        await new Promise((r) => setTimeout(r, 200));
+      }
+
+      const hasMore = searchCache.results.length > start + perPage;
+      const isFeed = searchCache.mode === 'feed';
+      const controlFooter =
+        `📋 *خيارات التحكم (${start + 1} - ${start + slice.length}):*\n` +
+        `• أرسل رقم الفيديو للتحميل (مثل: *${start + 1}* أو *${start + 1}ع* أو *${start + 1}ص* أو *${start + 1}ق*)\n` +
+        `• *اشتراك ${start + 1}* ⬅️ الاشتراك بقناة الفيديو وتفعيل الإشعارات\n` +
+        (isFeed ? `• *عجبني ${start + 1}* ⬅️ تدريب المقترحات على نفس هذا المحتوى\n` : '') +
+        (hasMore ? `• *المزيد* ⬅️ عرض الدفعة التالية\n` : '') +
+        `• *مسح* ⬅️ تنظيف القائمة من المحادثة`;
+
+      await reply({ text: controlFooter }, true);
+    };
+
+    const sendMedia = async (url, { quality = '480', splitMode = 'auto' } = {}, metaItem = null, triggerMsgKey = null) => {
       const id = Date.now();
       let outFile = '';
       let splitFiles = [];
       const statusKeys = [];
       if (triggerMsgKey) statusKeys.push(triggerMsgKey);
 
+      const customTitle = metaItem?.title || '';
+      if (metaItem) recordInterest(metaItem.title, metaItem.uploader);
+
       const isYouTube = /(?:youtube\.com|youtu\.be)/i.test(url);
 
-      // تشغيل yt-dlp مع إعادة محاولة ذكية تلقائية عند الفشل
       const runSmartDownload = async (dlArgs) => {
         try {
           return await runYtDlp(dlArgs, { useCookies: isYouTube });
         } catch (firstErr) {
-          // محاولة 2: بدون كوكيز وبمحاكاة متصفح حديث مع السماح بأي شهادة SSL
           try {
             return await runYtDlp(dlArgs, {
               useCookies: false,
@@ -551,11 +799,7 @@ async function startBot() {
           const safeName = `${(customTitle || 'audio').replace(/[\\/:*?"<>|]/g, '_')}.mp3`;
 
           if (sizeMB < 95) {
-            await reply({
-              audio: { url: outFile },
-              mimetype: 'audio/mpeg',
-              ptt: false
-            });
+            await reply({ audio: { url: outFile }, mimetype: 'audio/mpeg', ptt: false });
             await reply({ text: `🎵 *${customTitle || 'تم تحميل الصوت'}* (${sizeMB.toFixed(1)} MB)` });
           } else {
             await reply({
@@ -569,7 +813,6 @@ async function startBot() {
           return;
         }
 
-        // تحميل الفيديو
         outFile = `/tmp/video_${id}.mp4`;
         const maxH = quality;
         const formatSelector =
@@ -593,7 +836,6 @@ async function startBot() {
         const safeTitle = (customTitle || 'video').replace(/[\\/:*?"<>|]/g, '_');
         const MAX_PART_SEC = 1800; // 30 دقيقة بالضبط لكل جزء
 
-        // التقسيم يتم فقط إذا طلب المستخدم "مقسم" أو إذا تجاوز الفيديو 30 دقيقة (ولم يطلب "كامل")
         const needsSplit =
           splitMode !== 'full' &&
           (splitMode === 'split' || durationSec > MAX_PART_SEC);
@@ -631,7 +873,6 @@ async function startBot() {
           }
         }
 
-        // إرسال الفيديو كقطعة واحدة
         if (sizeMB < 95) {
           await reply({
             video: { url: outFile },
@@ -651,8 +892,8 @@ async function startBot() {
         console.error('[DL_ERR]', err.message);
         const aiExplain = await askGemini(
           `فشل تحميل هذا الرابط في أداة yt-dlp: ${url}\n` +
-          `رسالة الخطأ التقنية: ${err.message.slice(0, 400)}\n` +
-          `اشرح للمستخدم بالعربية في سطرين فقط سبب فشل الرابط (مثلاً: محمي بتشفير حقوق ملكية DRM، أو يتطلب تسجيل دخول، أو رابط منتهي، أو موقع غير مدعوم) واقترح عليه حلاً بديلاً إن وجد.`
+          `رسالة الخطأ: ${err.message.slice(0, 400)}\n` +
+          `اشرح للمستخدم بالعربية في سطرين فقط سبب فشل الرابط واقترح حلاً بديلاً إن وجد.`
         );
         const reasonText = aiExplain ? `\n\n🤖 *التشخيص:* ${aiExplain}` : '';
         await reply({ text: `❌ تعذر تحميل الرابط:\n${err.message.slice(0, 220)}${reasonText}` });
@@ -662,8 +903,230 @@ async function startBot() {
       }
     };
 
-    const handleDirectOrMediaUrl = async (url, rawModifiers, triggerKey) => {
-      const cleanUrl = url.replace(/[)>\]"']+$/, '');
+    const executeSearch = async (rawQuery) => {
+      const query = rawQuery.replace(/^(?:بحث|يوتيوب)\s+/i, '').trim();
+      searchSessionKeys = [msg.key];
+      await reply({ text: `🔍 جاري البحث في يوتيوب عن: "${query}"...` }, true);
+
+      const { items, correctionNote } = await smartYouTubeSearch(query);
+      if (!items.length) {
+        await cleanSearchMessages();
+        return reply({
+          text: `❌ لم يتم العثور على نتائج مطابقة لعبارة "${query}".\n💡 جرّب كتابة اسم القناة أو الكلمة بشكل أوضح.`
+        });
+      }
+
+      if (correctionNote) {
+        await reply({ text: correctionNote }, true);
+      }
+
+      searchCache = { results: items, page: 0, query, mode: 'search' };
+      writeJson(CACHE_FILE, searchCache);
+      await showVideoCardsPage(0);
+    };
+
+    // 1. فحص الحالة
+    if (/^(حالة|فحص|ping|تيست)$/i.test(text)) {
+      const aiStatus = process.env.GEMINI_API_KEY ? 'مفعّل ✅' : 'غير مضاف';
+      const cookieStatus = HAS_COOKIES ? 'مفعّلة ✅' : 'غير مضافة';
+      const patStatus = process.env.GH_TOKEN ? 'مفعّل ✅' : 'افتراضي';
+      await reply({
+        text:
+          `🟢 البوت متصل وشغال 24/7.\n` +
+          `🤖 الذكاء الاصطناعي (Gemini): ${aiStatus}\n` +
+          `🍪 كوكيز يوتيوب: ${cookieStatus}\n` +
+          `🔔 القنوات المشترك بها: ${subscriptions.length} قناة\n` +
+          `♻️ تجديد السيرفر التلقائي: ${patStatus}`
+      });
+      return;
+    }
+
+    // 2. مسح رسائل القائمة
+    if (/^(مسح|تنظيف)$/i.test(text)) {
+      await cleanSearchMessages([msg.key]);
+      await reply({ text: '🧹 تم تنظيف رسائل القائمة.' });
+      return;
+    }
+
+    // 3. عرض المزيد من النتائج أو المقترحات
+    if (/^(المزيد|بعد|التالي)$/i.test(text) && searchCache.results.length > 0) {
+      searchSessionKeys.push(msg.key);
+      const nextPage = searchCache.page + 1;
+      if (nextPage * 5 >= searchCache.results.length) {
+        return reply({ text: 'وصلت إلى نهاية القائمة الحالية.' }, true);
+      }
+      searchCache.page = nextPage;
+      writeJson(CACHE_FILE, searchCache);
+      await showVideoCardsPage(nextPage);
+      return;
+    }
+
+    // 4. الصفحة الرئيسية / مقترحات خوارزمية يوتيوب
+    if (/^(مقترحات|المقترحات|الرئيسية|تصفح|اقترحلي|اقترح)$/i.test(text)) {
+      searchSessionKeys = [msg.key];
+      await reply({ text: '📺 جاري تجهيز مقترحات يوتيوب المخصصة لك...' }, true);
+      const feedItems = await buildYouTubeRecommendations();
+      if (!feedItems.length) {
+        return reply({ text: 'تعذر جلب المقترحات حالياً، جرّب البحث عن أي فيديو أولاً.' });
+      }
+      searchCache = { results: feedItems, page: 0, query: 'مقترحات يوتيوب', mode: 'feed' };
+      writeJson(CACHE_FILE, searchCache);
+      await showVideoCardsPage(0);
+      return;
+    }
+
+    // 5. تدريب الخوارزمية على المحتوى الذي يعجبك (عجبني 2 / هذا تمام 2)
+    const likeMatch = text.match(/^(?:عجبني|هذا تمام|تمام|ممتاز)\s*([1-9]|1[0-2])$/i);
+    if (likeMatch && searchCache.results.length > 0) {
+      const idx = parseInt(likeMatch[1], 10) - 1;
+      const item = searchCache.results[idx];
+      if (item) {
+        recordInterest(item.title, item.uploader);
+        await reply({ text: `👍 تم حفظ اهتمامك بـ (*${item.uploader}*)! سأعتمد هذا الذوق في المقترحات القادمة.` }, true);
+      }
+      return;
+    }
+
+    // 6. الاشتراك الحقيقي في قناة يوتيوب وتفعيل الإشعارات
+    const subMatch = text.match(/^(?:اشتراك|اشترك)\s+(.+)$/i);
+    if (subMatch) {
+      const target = subMatch[1].trim();
+      await reply({ text: `⏳ جاري البحث عن القناة وتفعيل الاشتراك والإشعارات...` });
+
+      let channelId = '';
+      let channelName = '';
+      let latestVideoId = '';
+
+      // إذا كتب رقم فيديو من القائمة الحالية (مثلاً: اشتراك 2)
+      const numPick = target.match(/^([1-9]|1[0-2])$/);
+      if (numPick && searchCache.results[parseInt(numPick[1], 10) - 1]) {
+        const picked = searchCache.results[parseInt(numPick[1], 10) - 1];
+        channelId = picked.channelId;
+        channelName = picked.uploader;
+        latestVideoId = picked.id;
+        if (!channelId) {
+          try {
+            const rawInfo = await runYtDlp([`https://www.youtube.com/watch?v=${picked.id}`, '--dump-json', '--no-download'], { timeoutMs: 20000 });
+            const info = JSON.parse(rawInfo.trim().split('\n')[0]);
+            channelId = info.channel_id || '';
+            channelName = info.channel || info.uploader || channelName;
+          } catch (_) {}
+        }
+      } else if (target.startsWith('http://') || target.startsWith('https://')) {
+        try {
+          const rawInfo = await runYtDlp([target, '--playlist-items', '1', '--dump-json', '--flat-playlist'], { timeoutMs: 25000 });
+          const info = JSON.parse(rawInfo.trim().split('\n')[0]);
+          channelId = info.channel_id || info.playlist_channel_id || '';
+          channelName = info.channel || info.uploader || info.playlist_uploader || 'قناة يوتيوب';
+          latestVideoId = info.id || '';
+        } catch (_) {}
+      } else {
+        try {
+          const items = await fetchYouTubeEntries(`ytsearch3:${target}`, 3);
+          if (items.length > 0) {
+            channelId = items[0].channelId;
+            channelName = items[0].uploader;
+            latestVideoId = items[0].id;
+            if (!channelId) {
+              const rawInfo = await runYtDlp([`https://www.youtube.com/watch?v=${items[0].id}`, '--dump-json', '--no-download'], { timeoutMs: 20000 });
+              const info = JSON.parse(rawInfo.trim().split('\n')[0]);
+              channelId = info.channel_id || '';
+              channelName = info.channel || info.uploader || channelName;
+            }
+          }
+        } catch (_) {}
+      }
+
+      if (!channelId || !channelId.startsWith('UC')) {
+        return reply({ text: `❌ لم أتمكن من تحديد معرّف القناة لـ "${target}".\n💡 ابحث عن فيديو للقناة أولاً ثم أرسل *اشتراك 1* أو الصق رابط القناة.` });
+      }
+
+      if (subscriptions.some((s) => s.channelId === channelId)) {
+        return reply({ text: `✅ أنت مشترك بالفعل في قناة *${channelName}* وإشعاراتها مفعّلة.` });
+      }
+
+      const realSubOk = await subscribeRealYouTubeAccount(channelId);
+      const rssVids = await fetchChannelRssVideos(channelId);
+      const lastId = rssVids[0]?.id || latestVideoId || '';
+
+      subscriptions.push({
+        channelId,
+        channelName,
+        lastVideoId: lastId,
+        addedAt: Date.now()
+      });
+      writeJson(SUBS_FILE, subscriptions);
+      recordInterest('', channelName);
+
+      const realNote = realSubOk
+        ? '✅ تم الاشتراك في حسابك الحقيقي على يوتيوب + تفعيل إشعارات واتساب.'
+        : '✅ تم تفعيل إشعارات القناة في واتساب (سأبلغك فور نزول أي حلقة جديدة).';
+
+      await reply({
+        text: `🔔 *تم الاشتراك بنجاح!*\n📺 القناة: *${channelName}*\n${realNote}`
+      });
+      return;
+    }
+
+    // 7. عرض قائمة القنوات المشترك بها
+    if (/^(قنواتي|اشتراكاتي|القنوات)$/i.test(text)) {
+      if (!subscriptions.length) {
+        return reply({ text: '📭 لم تشترك في أي قناة بعد.\nللاشتراك أرسل: *اشتراك اسم القناة* أو *اشتراك 1* بعد البحث.' });
+      }
+      const list = subscriptions.map((s, i) => `*${i + 1}.* ${s.channelName}`).join('\n');
+      await reply({
+        text: `📺 *القنوات المشترك بها (${subscriptions.length}):*\n\n${list}\n\n💡 أرسل *فحص القنوات* للتحقق الآن، أو *الغاء اشتراك 1* للحذف.`
+      });
+      return;
+    }
+
+    // 8. إلغاء الاشتراك من قناة
+    const unsubMatch = text.match(/^(?:الغاء اشتراك|إلغاء اشتراك|حذف قناة)\s+(.+)$/i);
+    if (unsubMatch) {
+      const q = unsubMatch[1].trim();
+      const num = parseInt(q, 10);
+      let removed = null;
+      if (!isNaN(num) && subscriptions[num - 1]) {
+        removed = subscriptions.splice(num - 1, 1)[0];
+      } else {
+        const idx = subscriptions.findIndex((s) => s.channelName.toLowerCase().includes(q.toLowerCase()));
+        if (idx !== -1) removed = subscriptions.splice(idx, 1)[0];
+      }
+      if (!removed) return reply({ text: 'لم يتم العثور على هذه القناة في اشتراكاتك.' });
+      writeJson(SUBS_FILE, subscriptions);
+      await reply({ text: `🗑️ تم إلغاء الاشتراك من قناة *${removed.channelName}*.` });
+      return;
+    }
+
+    // 9. فحص القنوات يدوياً الآن
+    if (/^(فحص القنوات|تحديث القنوات)$/i.test(text)) {
+      if (!subscriptions.length) return reply({ text: 'لا توجد قنوات مشترك بها حالياً.' });
+      await reply({ text: '🔎 جاري فحص القنوات المشترك بها...' });
+      await checkSubscriptionsForNewVideos(true);
+      return;
+    }
+
+    // 10. اختيار رقم من القائمة (1 إلى 12)
+    const pickMatch = text.match(/^([1-9]|1[0-2])(?:\s*([عفقصك]|360|480|720|1080|صوت|mp3|عالي|عالية|فول|ضعيف|مقسم|اجزاء|أجزاء|كامل)(?:\s+(?:360|480|720|1080|صوت|mp3|عالي|عالية|فول|ضعيف|مقسم|اجزاء|أجزاء|كامل|[عفقصك]))*)?$/i);
+    if (pickMatch) {
+      if (!searchCache.results.length) {
+        return reply({ text: 'قائمة البحث فارغة حالياً، اكتب اسم الفيديو للبحث أولاً.' });
+      }
+      const idx = parseInt(pickMatch[1], 10) - 1;
+      const item = searchCache.results[idx];
+      if (!item) return reply({ text: 'رقم غير موجود في القائمة.' });
+
+      const restText = text.slice(pickMatch[1].length);
+      const options = parseModifiers(restText);
+      await sendMedia(`https://www.youtube.com/watch?v=${item.id}`, options, item, msg.key);
+      return;
+    }
+
+    // 11. اكتشاف أي رابط مباشر أو رابط موقع فيديو/أفلام
+    const urlMatch = text.match(/(https?:\/\/[^\s]+)/i);
+    if (urlMatch) {
+      const cleanUrl = urlMatch[1].replace(/[)>\]"']+$/, '');
+      const surroundingText = text.replace(urlMatch[1], ' ').trim();
       const isDirectExtension = /\.(zip|rar|7z|apk|ipa|pdf|exe|dmg|iso|mp3|m4a|wav|aac|ogg|flac|mp4|mkv|avi|mov|webm|ts)(\?.*)?$/i.test(cleanUrl);
       const isKnownVideoSite = /(?:youtube\.com|youtu\.be|tiktok\.com|instagram\.com|facebook\.com|fb\.watch|twitter\.com|x\.com|vimeo\.com|dailymotion\.com|twitch\.tv|soundcloud\.com|t\.me)/i.test(cleanUrl);
 
@@ -683,161 +1146,15 @@ async function startBot() {
         } catch (err) {
           cleanup(tempFile);
           if (statusMsg?.key) await deleteKeys([statusMsg.key]);
-          if (err.message !== 'HTML_PAGE') {
-            // إذا فشل السحب المباشر نمرره لـ yt-dlp كخطة بديلة
-          }
         }
       }
 
-      const options = parseModifiers(rawModifiers);
-      await sendMedia(cleanUrl, options, '', triggerKey);
-    };
-
-    const showSearchPage = async (pageIndex) => {
-      const perPage = 6;
-      const start = pageIndex * perPage;
-      const slice = searchCache.results.slice(start, start + perPage);
-
-      if (!slice.length) {
-        return reply({ text: 'لا توجد نتائج إضافية لهذا البحث.' }, true);
-      }
-
-      const gridPath = `/tmp/grid_${Date.now()}.jpg`;
-      const hasGrid = await buildThumbnailGrid(slice, start + 1, gridPath);
-
-      const listLines = slice.map((v, i) => {
-        const num = start + i + 1;
-        return `*${num}.* ${v.title}\n   📺 ${v.uploader || 'YouTube'} | ⏱ ${formatDuration(v.duration)}`;
-      });
-
-      const hasMore = searchCache.results.length > start + perPage;
-      const footer =
-        `\n━━━━━━━━━━━━━━\n` +
-        `⚡ *طريقة الطلب السريعة:*\n` +
-        `• *${start + 1}* ⬅️ فيديو مباشر (480p)\n` +
-        `• *${start + 1}ع* أو *${start + 1} 720* ⬅️ دقة عالية HD\n` +
-        `• *${start + 1}ف* أو *${start + 1} 1080* ⬅️ فول HD\n` +
-        `• *${start + 1}ص* أو *${start + 1} صوت* ⬅️ صوت MP3\n` +
-        `• *${start + 1}ق* أو *${start + 1} مقسم* ⬅️ تقسيم كل 30 دقيقة\n` +
-        `• *${start + 1}ك* أو *${start + 1} كامل* ⬅️ ملف واحد كامل\n` +
-        `• *صورة ${start + 1}* ⬅️ عرض صورة وتفاصيل الفيديو` +
-        (hasMore ? `\n• *المزيد* ⬅️ عرض النتائج من ${start + perPage + 1} إلى ${Math.min(searchCache.results.length, start + perPage * 2)}` : '');
-
-      const captionText = `${listLines.join('\n\n')}${footer}`;
-
-      if (hasGrid) {
-        await reply({ image: { url: gridPath }, caption: captionText }, true);
-        cleanup(gridPath);
-      } else {
-        await reply({ text: captionText }, true);
-      }
-    };
-
-    const executeSearch = async (rawQuery) => {
-      const query = rawQuery.replace(/^بحث\s+/, '').trim();
-      searchSessionKeys = [msg.key];
-      await reply({ text: `🔍 جاري البحث في يوتيوب عن: "${query}"...` }, true);
-
-      const { items, correctionNote } = await smartYouTubeSearch(query);
-      if (!items.length) {
-        await cleanSearchMessages();
-        return reply({
-          text: `❌ لم يتم العثور على نتائج مطابقة لعبارة "${query}".\n💡 جرّب كتابة اسم الفنان أو الكلمة بشكل أوضح.`
-        });
-      }
-
-      if (correctionNote) {
-        await reply({ text: correctionNote }, true);
-      }
-
-      searchCache = { results: items, page: 0, query };
-      saveSearchCache(searchCache);
-      await showSearchPage(0);
-    };
-
-    // 1. فحص الحالة
-    if (/^(حالة|فحص|ping|تيست)$/i.test(text)) {
-      const aiStatus = process.env.GEMINI_API_KEY ? 'مفعّل ✅' : 'غير مضاف';
-      const cookieStatus = HAS_COOKIES ? 'مفعّلة ✅' : 'غير مضافة';
-      await reply({
-        text: `🟢 البوت متصل وشغال حالياً 100%.\n🤖 المساعد الذكي (Gemini): ${aiStatus}\n🍪 كوكيز يوتيوب: ${cookieStatus}`
-      });
+      const options = parseModifiers(surroundingText);
+      await sendMedia(cleanUrl, options, null, msg.key);
       return;
     }
 
-    // 2. تنظيف رسائل البحث
-    if (/^(مسح|تنظيف)$/i.test(text)) {
-      await cleanSearchMessages([msg.key]);
-      await reply({ text: '🧹 تم تنظيف رسائل البحث.' });
-      return;
-    }
-
-    // 3. عرض المزيد من النتائج
-    if (/^(المزيد|بعد|التالي)$/i.test(text) && searchCache.results.length > 0) {
-      searchSessionKeys.push(msg.key);
-      const nextPage = searchCache.page + 1;
-      if (nextPage * 6 >= searchCache.results.length) {
-        return reply({ text: 'وصلت إلى نهاية نتائج البحث.' }, true);
-      }
-      searchCache.page = nextPage;
-      saveSearchCache(searchCache);
-      await showSearchPage(nextPage);
-      return;
-    }
-
-    // 4. معاينة صورة وتفاصيل فيديو محدد
-    const previewMatch = text.match(/^(?:صورة|صوره|معاينة|معاينه|تفاصيل)\s*([1-9]|1[0-2])$/i);
-    if (previewMatch) {
-      searchSessionKeys.push(msg.key);
-      if (!searchCache.results.length) {
-        return reply({ text: 'ابحث عن اسم فيديو أولاً لعرض تفاصيله.' }, true);
-      }
-      const idx = parseInt(previewMatch[1], 10) - 1;
-      const item = searchCache.results[idx];
-      if (!item) return reply({ text: 'رقم غير موجود في القائمة.' }, true);
-
-      const hdThumb = `https://i.ytimg.com/vi/${item.id}/hqdefault.jpg`;
-      const infoCaption =
-        `🎬 *${item.title}*\n` +
-        `📺 القناة: ${item.uploader || 'YouTube'}\n` +
-        `⏱ المدة: ${formatDuration(item.duration)}\n\n` +
-        `للتحميل أرسل: *${idx + 1}* (فيديو) أو *${idx + 1}ع* (720p) أو *${idx + 1}ص* (صوت)`;
-
-      try {
-        await reply({ image: { url: hdThumb }, caption: infoCaption }, true);
-      } catch (_) {
-        await reply({ text: infoCaption }, true);
-      }
-      return;
-    }
-
-    // 5. اختيار رقم من نتائج البحث
-    const pickMatch = text.match(/^([1-9]|1[0-2])(?:\s*([عفقصك]|360|480|720|1080|صوت|mp3|عالي|عالية|فول|ضعيف|مقسم|اجزاء|أجزاء|كامل)(?:\s+(?:360|480|720|1080|صوت|mp3|عالي|عالية|فول|ضعيف|مقسم|اجزاء|أجزاء|كامل|[عفقصك]))*)?$/i);
-    if (pickMatch) {
-      if (!searchCache.results.length) {
-        return reply({ text: 'قائمة البحث فارغة حالياً، اكتب اسم الفيديو للبحث أولاً.' });
-      }
-      const idx = parseInt(pickMatch[1], 10) - 1;
-      const item = searchCache.results[idx];
-      if (!item) return reply({ text: 'رقم غير موجود في القائمة.' });
-
-      const restText = text.slice(pickMatch[1].length);
-      const options = parseModifiers(restText);
-      const videoUrl = `https://www.youtube.com/watch?v=${item.id}`;
-      await sendMedia(videoUrl, options, item.title, msg.key);
-      return;
-    }
-
-    // 6. اكتشاف أي رابط في الرسالة (حتى لو كُتب قبله أو بعده نص مثل: حمل هذا الرابط 720 https://...)
-    const urlMatch = text.match(/(https?:\/\/[^\s]+)/i);
-    if (urlMatch) {
-      const foundUrl = urlMatch[1];
-      const surroundingText = text.replace(foundUrl, ' ').trim();
-      await handleDirectOrMediaUrl(foundUrl, surroundingText, msg.key);
-      return;
-    }
-
-    // 7. جلب آخر فيديو مباشرة
+    // 12. جلب آخر فيديو مباشرة
     if (/^(اخر|آخر)\s+فيديو\s+/i.test(text) || /الفيديو\s+(الاخير|الأخير)/i.test(text)) {
       const query = text
         .replace(/^(اخر|آخر)\s+فيديو\s+/i, '')
@@ -846,46 +1163,61 @@ async function startBot() {
       if (!query) return;
       const searchNotice = await reply({ text: `🔎 جاري جلب أحدث فيديو لـ: "${query}"...` }, true);
       const { items } = await smartYouTubeSearch(query);
-      if (!items.length) {
-        return reply({ text: 'لم يتم العثور على فيديو مطابق.' });
-      }
+      if (!items.length) return reply({ text: 'لم يتم العثور على فيديو مطابق.' });
       if (searchNotice?.key) searchSessionKeys.push(searchNotice.key);
-      await sendMedia(`https://www.youtube.com/watch?v=${items[0].id}`, { quality: '480', splitMode: 'auto' }, items[0].title, msg.key);
+      await sendMedia(`https://www.youtube.com/watch?v=${items[0].id}`, { quality: '480', splitMode: 'auto' }, items[0], msg.key);
       return;
     }
 
-    // 8. فهم الطلبات الطبيعية عبر Gemini إذا احتوت الرسالة على أوامر وصفية
-    if (process.env.GEMINI_API_KEY && /(?:حمل|نزل|اريد|دز|جيب|اسحب|قسم|نص ساعة|بدقة|رقم\s*\d+)/i.test(text)) {
-      const aiIntentRaw = await askGemini(
-        `حلل طلب المستخدم التالي لبوت تحميل فيديوهات وأرجع JSON فقط بالصيغة:\n` +
-        `{"action":"pick"|"search","index":number|null,"query":string,"quality":"360"|"480"|"720"|"1080"|"audio","splitMode":"auto"|"split"|"full"}\n` +
-        `ملاحظة: إذا قال "رقم 2" أو "الثاني" اجعل action="pick" و index=2. إذا قال "صوت" اجعل quality="audio". إذا قال "عالية" أو "720" اجعل quality="720". إذا قال "1080" أو "فول" اجعل quality="1080". إذا قال "قسمه" أو "نص ساعة" اجعل splitMode="split". إذا قال "كامل" اجعل splitMode="full".\n` +
+    // 13. الذكاء الاصطناعي الشامل + التوجيه الذكي بين (سؤال عام) و (بحث يوتيوب)
+    const isExplicitAi = /^(?:ذكاء|سؤال|اسأل|ai)\s+/i.test(text);
+    const isExplicitYt = /^(?:بحث|يوتيوب|فيديو|اغنية|أغنية|حلقة|مقطع)\s+/i.test(text);
+
+    if (isExplicitAi) {
+      const q = text.replace(/^(?:ذكاء|سؤال|اسأل|ai)\s+/i, '').trim();
+      const aiReply = await askGemini(`أجب المستخدم بوضوح واختصار عملي باللغة العربية:\n${q}`, { timeoutMs: 20000 });
+      await reply({ text: aiReply || '❌ تعذر الاتصال بالذكاء الاصطناعي حالياً.' });
+      return;
+    }
+
+    if (!isExplicitYt && process.env.GEMINI_API_KEY) {
+      const routerRaw = await askGemini(
+        `صنّف رسالة المستخدم التالية في واتساب وأرجع JSON فقط:\n` +
+        `{"type":"chat"|"search"|"pick","reply":string,"query":string,"index":number|null,"quality":"360"|"480"|"720"|"1080"|"audio","splitMode":"auto"|"split"|"full"}\n` +
+        `القواعد:\n` +
+        `- إذا كانت الرسالة سؤالاً عاماً، طلب كتابة، ترجمة، برمجة، معلومة، أو دردشة: اجعل type="chat" واكتب الإجابة الكاملة الوافية باللغة العربية في "reply".\n` +
+        `- إذا كانت الرسالة اسم فنان، أغنية، مسلسل، فيلم، قناة، أو بحث عن فيديو: اجعل type="search" واكتب عبارة البحث في "query".\n` +
+        `- إذا طلب تحميل رقم من القائمة (مثل "حمل الثاني صوت" أو "رقم 1 دقة عالية وقسمه"): اجعل type="pick" وحدد index و quality و splitMode.\n` +
         `رسالة المستخدم: "${text}"`,
-        { jsonMode: true, timeoutMs: 8000 }
+        { jsonMode: true, timeoutMs: 12000 }
       );
 
-      if (aiIntentRaw) {
+      if (routerRaw) {
         try {
-          const intent = JSON.parse(aiIntentRaw);
-          if (intent.action === 'pick' && intent.index && searchCache.results[intent.index - 1]) {
-            const item = searchCache.results[intent.index - 1];
+          const decision = JSON.parse(routerRaw);
+          if (decision.type === 'chat' && decision.reply) {
+            await reply({ text: decision.reply });
+            return;
+          }
+          if (decision.type === 'pick' && decision.index && searchCache.results[decision.index - 1]) {
+            const item = searchCache.results[decision.index - 1];
             await sendMedia(
               `https://www.youtube.com/watch?v=${item.id}`,
-              { quality: intent.quality || '480', splitMode: intent.splitMode || 'auto' },
-              item.title,
+              { quality: decision.quality || '480', splitMode: decision.splitMode || 'auto' },
+              item,
               msg.key
             );
             return;
           }
-          if (intent.action === 'search' && intent.query) {
-            await executeSearch(intent.query);
+          if (decision.type === 'search' && decision.query) {
+            await executeSearch(decision.query);
             return;
           }
         } catch (_) {}
       }
     }
 
-    // 9. البحث الافتراضي في يوتيوب
+    // 14. البحث الافتراضي في يوتيوب
     await executeSearch(text);
   });
 }
