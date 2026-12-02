@@ -14,7 +14,6 @@ const { execFile } = require('child_process');
 const { pipeline } = require('stream/promises');
 const { Readable } = require('stream');
 
-// منع انهيار العملية عند أي خطأ شبكة عابر
 process.on('uncaughtException', (err) => console.error('[UNCAUGHT]', err.message));
 process.on('unhandledRejection', (err) => console.error('[UNHANDLED]', err?.message || err));
 
@@ -77,7 +76,7 @@ const BASE_YTDLP_ARGS = [
   '--js-runtimes', 'node'
 ];
 
-function execCmd(bin, args, timeoutMs = 1000 * 60 * 8) {
+function execCmd(bin, args, timeoutMs = 1000 * 60 * 12) {
   return new Promise((resolve, reject) => {
     execFile(bin, args, { maxBuffer: 1024 * 1024 * 35, timeout: timeoutMs }, (err, stdout, stderr) => {
       if (err) {
@@ -93,12 +92,11 @@ function execCmd(bin, args, timeoutMs = 1000 * 60 * 8) {
   });
 }
 
-function runYtDlp(args, { useCookies = true, extraArgs = [], timeoutMs = 1000 * 60 * 8 } = {}) {
+function runYtDlp(args, { useCookies = true, extraArgs = [], timeoutMs = 1000 * 60 * 12 } = {}) {
   const cookieArgs = useCookies && HAS_COOKIES ? ['--cookies', '/tmp/cookies.txt'] : [];
   return execCmd('yt-dlp', [...BASE_YTDLP_ARGS, ...cookieArgs, ...extraArgs, ...args], timeoutMs);
 }
 
-// الاتصال بـ Gemini كمساعد ذكي شامل ومصلح تلقائي
 async function askGemini(prompt, { jsonMode = false, timeoutMs = 15000 } = {}) {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) return null;
@@ -174,6 +172,21 @@ function formatDuration(sec) {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
+function secToHms(totalSec) {
+  const t = Math.max(0, Math.floor(totalSec));
+  const h = Math.floor(t / 3600);
+  const m = Math.floor((t % 3600) / 60);
+  const s = t % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function normalizeTimestamp(ts) {
+  const parts = ts.trim().split(':').map((p) => p.padStart(2, '0'));
+  if (parts.length === 2) return `00:${parts[0]}:${parts[1]}`;
+  if (parts.length === 3) return `${parts[0]}:${parts[1]}:${parts[2]}`;
+  return ts;
+}
+
 function formatViews(num) {
   if (!num || isNaN(num)) return '';
   const n = Number(num);
@@ -182,7 +195,6 @@ function formatViews(num) {
   return String(n);
 }
 
-// حساب وقت نزول الفيديو في يوتيوب بصيغة عربية واضحة
 function formatRelativeUploadTime(v) {
   let uploadMs = 0;
   if (v.timestamp && !isNaN(v.timestamp)) {
@@ -246,16 +258,77 @@ async function splitVideoFile(inputPath, segmentSec, idPrefix) {
     .map((f) => `/tmp/${f}`);
 }
 
+// استخراج الدقة + وضع التقسيم + النطاق الزمني المطلوب (مثل: اول 3 ساعات، من ساعة 3 الى 6، أو 00:00:00-03:00:00)
 function parseModifiers(rawMod) {
-  const tokens = (rawMod || '')
+  const text = (rawMod || '').trim();
+  let quality = '480';
+  let splitMode = 'auto';
+  let section = '';
+  let sectionLabel = '';
+
+  // 1. صيغة طابع زمني صريح مثل 00:00:00-03:00:00 أو 03:00:00-06:00:00
+  const explicitRange = text.match(/(\d{1,2}:\d{2}(?::\d{2})?)\s*[-–—]\s*(\d{1,2}:\d{2}(?::\d{2})?)/);
+  if (explicitRange) {
+    const start = normalizeTimestamp(explicitRange[1]);
+    const end = normalizeTimestamp(explicitRange[2]);
+    section = `*${start}-${end}`;
+    sectionLabel = `من ${start} إلى ${end}`;
+  }
+
+  // 2. صيغة "اول X ساعات" أو "أول ساعتين" أو "اول ساعة"
+  if (!section) {
+    if (/(?:اول|أول)\s+(?:نص|نصف)\s+(?:ساعة|ساعه)/i.test(text)) {
+      section = '*00:00:00-00:30:00';
+      sectionLabel = 'أول 30 دقيقة';
+    } else if (/(?:اول|أول)\s+(?:ساعتين)/i.test(text)) {
+      section = '*00:00:00-02:00:00';
+      sectionLabel = 'أول ساعتين';
+    } else if (/(?:اول|أول)\s+(?:ساعة|ساعه)(?!\s*\d)/i.test(text)) {
+      section = '*00:00:00-01:00:00';
+      sectionLabel = 'أول ساعة';
+    } else {
+      const firstHours = text.match(/(?:اول|أول)\s+(\d+(?:\.\d+)?)\s*(?:ساعات|ساعه|ساعة|س)/i);
+      if (firstHours) {
+        const hrs = parseFloat(firstHours[1]);
+        const end = secToHms(hrs * 3600);
+        section = `*00:00:00-${end}`;
+        sectionLabel = `أول ${hrs} ساعات`;
+      }
+    }
+  }
+
+  // 3. صيغة "اول X دقيقة"
+  if (!section) {
+    const firstMins = text.match(/(?:اول|أول)\s+(\d+)\s*(?:دقيقة|دقيقه|دقائق|دقايق|د)/i);
+    if (firstMins) {
+      const mins = parseInt(firstMins[1], 10);
+      const end = secToHms(mins * 60);
+      section = `*00:00:00-${end}`;
+      sectionLabel = `أول ${mins} دقيقة`;
+    }
+  }
+
+  // 4. صيغة "من ساعة X الى Y" أو "من X الى Y ساعات"
+  if (!section) {
+    const fromToHours = text.match(/من\s*(?:الساعة|الساعه|ساعة|ساعه)?\s*(\d+(?:\.\d+)?)\s*(?:الى|إلى|ل)\s*(?:الساعة|الساعه|ساعة|ساعه)?\s*(\d+(?:\.\d+)?)\s*(?:ساعات|ساعة|ساعه)?/i);
+    if (fromToHours) {
+      const h1 = parseFloat(fromToHours[1]);
+      const h2 = parseFloat(fromToHours[2]);
+      if (h2 > h1) {
+        const start = secToHms(h1 * 3600);
+        const end = secToHms(h2 * 3600);
+        section = `*${start}-${end}`;
+        sectionLabel = `من الساعة ${h1} إلى ${h2}`;
+      }
+    }
+  }
+
+  const tokens = text
     .toLowerCase()
     .replace(/([عفقصك])/g, ' $1 ')
     .trim()
     .split(/\s+/)
     .filter(Boolean);
-
-  let quality = '480';
-  let splitMode = 'auto';
 
   for (const t of tokens) {
     if (t === 'صوت' || t === 'mp3' || t === 'ص') quality = 'audio';
@@ -267,7 +340,7 @@ function parseModifiers(rawMod) {
     else if (t === 'كامل' || t === 'ك') splitMode = 'full';
   }
 
-  return { quality, splitMode };
+  return { quality, splitMode, section, sectionLabel };
 }
 
 function mapVideoItem(v) {
@@ -284,7 +357,6 @@ function mapVideoItem(v) {
   };
 }
 
-// استخراج تفاصيل الفيديوهات شاملةً وقت النشر وعدد المشاهدات ومعرف القناة
 async function fetchYouTubeEntries(ytTarget, limit = 10) {
   const parseLines = (raw) => {
     const seen = new Set();
@@ -302,7 +374,6 @@ async function fetchYouTubeEntries(ytTarget, limit = 10) {
       .map(mapVideoItem);
   };
 
-  // المحاولة 1: بيانات كاملة (تشمل وقت النشر الدقيق والمشاهدات ومعرف القناة)
   try {
     const raw = await runYtDlp([
       ytTarget,
@@ -315,7 +386,6 @@ async function fetchYouTubeEntries(ytTarget, limit = 10) {
     if (items.length > 0) return items;
   } catch (_) {}
 
-  // المحاولة 2: استخراج سريع كخطة بديلة
   const rawFlat = await runYtDlp([
     ytTarget,
     '--dump-json',
@@ -378,7 +448,6 @@ async function smartYouTubeSearch(rawQuery) {
   return { items: [], usedQuery, correctionNote: '' };
 }
 
-// الاشتراك الحقيقي في قناة يوتيوب عبر الكوكيز + حفظها لنظام الإشعارات
 async function subscribeRealYouTubeAccount(channelId) {
   if (!HAS_COOKIES || !channelId) return false;
   try {
@@ -428,7 +497,6 @@ async function subscribeRealYouTubeAccount(channelId) {
   }
 }
 
-// قراءة خلاصة RSS الرسمية للقناة للتحقق من الحلقات والفيديوهات الجديدة
 async function fetchChannelRssVideos(channelId) {
   try {
     const rssUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`;
@@ -458,7 +526,6 @@ async function fetchChannelRssVideos(channelId) {
   }
 }
 
-// فحص جميع القنوات المشترك بها وإرسال إشعار بدون تحميل الفيديو
 async function checkSubscriptionsForNewVideos(manualCheck = false) {
   if (!activeSock || !selfChatJid || subscriptions.length === 0) return 0;
 
@@ -486,7 +553,6 @@ async function checkSubscriptionsForNewVideos(manualCheck = false) {
         published: latest.published
       };
 
-      // إضافته لأعلى قائمة البحث ليسهل تحميله بالرقم 1 فوراً
       searchCache.results = [mapVideoItem(lastNotifiedItem), ...searchCache.results.filter((x) => x.id !== latest.id)].slice(0, 12);
       writeJson(CACHE_FILE, searchCache);
 
@@ -522,7 +588,6 @@ async function checkSubscriptionsForNewVideos(manualCheck = false) {
   return newCount;
 }
 
-// بناء مقترحات شبيهة بخوارزمية الصفحة الرئيسية في يوتيوب
 async function buildYouTubeRecommendations() {
   const collected = [];
   const seen = new Set();
@@ -536,7 +601,6 @@ async function buildYouTubeRecommendations() {
     }
   };
 
-  // 1. سحب مقترحات الصفحة الرئيسية الحقيقية لحسابك في يوتيوب
   if (HAS_COOKIES) {
     try {
       const homeItems = await fetchYouTubeEntries('https://www.youtube.com', 8);
@@ -544,13 +608,11 @@ async function buildYouTubeRecommendations() {
     } catch (_) {}
   }
 
-  // 2. جلب أحدث الفيديوهات من القنوات التي اشتركت بها
   for (const sub of subscriptions.slice(0, 4)) {
     const rssVids = await fetchChannelRssVideos(sub.channelId);
     addUnique(rssVids.slice(0, 2).map((v) => mapVideoItem({ ...v, uploader: sub.channelName, channel_id: sub.channelId })));
   }
 
-  // 3. توليد مقترحات مخصصة بناءً على سجل مشاهداتك واهتماماتك عبر Gemini
   const seedTopics = [...userInterests.history.slice(0, 6), ...userInterests.channels.slice(0, 4)];
   if (seedTopics.length > 0) {
     const aiQueriesRaw = await askGemini(
@@ -570,7 +632,6 @@ async function buildYouTubeRecommendations() {
     }
   }
 
-  // إذا كان الحساب جديداً تماماً ولا توجد اهتمامات بعد، نجلب أحدث الفيديوهات الرائجة
   if (collected.length < 4) {
     const fallbackItems = await fetchYouTubeEntries('ytsearch8:أحدث فيديوهات يوتيوب العراق والعرب', 8);
     addUnique(fallbackItems);
@@ -704,7 +765,6 @@ async function startBot() {
       if (toDelete.length > 0) await deleteKeys(toDelete);
     };
 
-    // عرض كل فيديو برسالة مستقلة: صورته بالأعلى وتحتها معلوماته الكاملة
     const showVideoCardsPage = async (pageIndex) => {
       const perPage = 5;
       const start = pageIndex * perPage;
@@ -748,7 +808,7 @@ async function startBot() {
       await reply({ text: controlFooter }, true);
     };
 
-    const sendMedia = async (url, { quality = '480', splitMode = 'auto' } = {}, metaItem = null, triggerMsgKey = null) => {
+    const sendMedia = async (url, { quality = '480', splitMode = 'auto', section = '', sectionLabel = '' } = {}, metaItem = null, triggerMsgKey = null) => {
       const id = Date.now();
       let outFile = '';
       let splitFiles = [];
@@ -759,8 +819,22 @@ async function startBot() {
       if (metaItem) recordInterest(metaItem.title, metaItem.uploader);
 
       const isYouTube = /(?:youtube\.com|youtu\.be)/i.test(url);
+      const isKick = /kick\.com/i.test(url);
+      const sectionArgs = section ? ['--download-sections', section] : [];
 
       const runSmartDownload = async (dlArgs) => {
+        // لمنصة Kick نستخدم تقمص متصفح Chrome أولاً لتجاوز Cloudflare
+        if (isKick) {
+          try {
+            return await runYtDlp(dlArgs, {
+              useCookies: false,
+              extraArgs: ['--impersonate', 'chrome']
+            });
+          } catch (_) {
+            // خطة بديلة إذا لم تتوفر مكتبة curl_cffi
+          }
+        }
+
         try {
           return await runYtDlp(dlArgs, { useCookies: isYouTube });
         } catch (firstErr) {
@@ -769,24 +843,36 @@ async function startBot() {
               useCookies: false,
               extraArgs: [
                 '--no-check-certificates',
-                '--user-agent',
-                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+                '--impersonate', 'chrome'
               ]
             });
           } catch (_) {
-            throw firstErr;
+            try {
+              return await runYtDlp(dlArgs, {
+                useCookies: false,
+                extraArgs: [
+                  '--no-check-certificates',
+                  '--user-agent',
+                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+                ]
+              });
+            } catch (_) {
+              throw firstErr;
+            }
           }
         }
       };
 
       try {
         const label = quality === 'audio' ? 'صوت MP3' : `دقة ${quality}p`;
-        const statusMsg = await reply({ text: `⏳ جاري التحميل (${label})، انتظر قليلاً...` });
+        const rangeNote = sectionLabel ? ` | ⏱ ${sectionLabel}` : '';
+        const statusMsg = await reply({ text: `⏳ جاري التحميل (${label}${rangeNote})، انتظر قليلاً...` });
         if (statusMsg?.key) statusKeys.push(statusMsg.key);
 
         if (quality === 'audio') {
           outFile = `/tmp/audio_${id}.mp3`;
           await runSmartDownload([
+            ...sectionArgs,
             '-f', 'ba[ext=m4a]/ba/b',
             '-x',
             '--audio-format', 'mp3',
@@ -800,13 +886,13 @@ async function startBot() {
 
           if (sizeMB < 95) {
             await reply({ audio: { url: outFile }, mimetype: 'audio/mpeg', ptt: false });
-            await reply({ text: `🎵 *${customTitle || 'تم تحميل الصوت'}* (${sizeMB.toFixed(1)} MB)` });
+            await reply({ text: `🎵 *${customTitle || 'تم تحميل الصوت'}*${rangeNote} (${sizeMB.toFixed(1)} MB)` });
           } else {
             await reply({
               document: { url: outFile },
               mimetype: 'audio/mpeg',
               fileName: safeName,
-              caption: `🎵 ${customTitle || 'تم تحميل الصوت'} (${sizeMB.toFixed(1)} MB)`
+              caption: `🎵 ${customTitle || 'تم تحميل الصوت'}${rangeNote} (${sizeMB.toFixed(1)} MB)`
             });
           }
           await cleanSearchMessages(statusKeys);
@@ -823,6 +909,7 @@ async function startBot() {
           `bv*+ba/b`;
 
         await runSmartDownload([
+          ...sectionArgs,
           '-f', formatSelector,
           '--merge-output-format', 'mp4',
           '--remux-video', 'mp4',
@@ -833,7 +920,7 @@ async function startBot() {
 
         const sizeMB = fs.statSync(outFile).size / (1024 * 1024);
         const durationSec = await getVideoDurationSec(outFile);
-        const safeTitle = (customTitle || 'video').replace(/[\\/:*?"<>|]/g, '_');
+        const safeTitle = (customTitle || (isKick ? 'kick_stream' : 'video')).replace(/[\\/:*?"<>|]/g, '_');
         const MAX_PART_SEC = 1800; // 30 دقيقة بالضبط لكل جزء
 
         const needsSplit =
@@ -842,7 +929,7 @@ async function startBot() {
 
         if (needsSplit && durationSec > 60) {
           const splitNotice = await reply({
-            text: `✂️ مدة الفيديو (${formatDuration(durationSec)}) تتجاوز 30 دقيقة، جاري تقسيمه إلى أجزاء كل جزء 30 دقيقة...`
+            text: `✂️ مدة المقطع (${formatDuration(durationSec)}) تتجاوز 30 دقيقة، جاري تقسيمه إلى أجزاء كل جزء 30 دقيقة...`
           });
           if (splitNotice?.key) statusKeys.push(splitNotice.key);
 
@@ -857,14 +944,14 @@ async function startBot() {
               if (partMB < 95) {
                 await reply({
                   video: { url: partPath },
-                  caption: `🎬 *${customTitle || 'فيديو'}*\n📌 ${partLabel} [${maxH}p] (${partMB.toFixed(1)} MB)`
+                  caption: `🎬 *${customTitle || 'فيديو'}*${rangeNote}\n📌 ${partLabel} [${maxH}p] (${partMB.toFixed(1)} MB)`
                 });
               } else {
                 await reply({
                   document: { url: partPath },
                   mimetype: 'video/mp4',
                   fileName: `${safeTitle}_part${i + 1}.mp4`,
-                  caption: `🎬 ${customTitle || 'فيديو'} — ${partLabel} [${maxH}p] (${partMB.toFixed(1)} MB)`
+                  caption: `🎬 ${customTitle || 'فيديو'}${rangeNote} — ${partLabel} [${maxH}p] (${partMB.toFixed(1)} MB)`
                 });
               }
             }
@@ -876,14 +963,14 @@ async function startBot() {
         if (sizeMB < 95) {
           await reply({
             video: { url: outFile },
-            caption: `✅ *${customTitle || 'تم التحميل'}* [${maxH}p] (${sizeMB.toFixed(1)} MB)`
+            caption: `✅ *${customTitle || 'تم التحميل'}*${rangeNote} [${maxH}p] (${sizeMB.toFixed(1)} MB)`
           });
         } else {
           await reply({
             document: { url: outFile },
             mimetype: 'video/mp4',
             fileName: `${safeTitle}.mp4`,
-            caption: `✅ ${customTitle || 'تم التحميل'} [${maxH}p] (${sizeMB.toFixed(1)} MB)`
+            caption: `✅ ${customTitle || 'تم التحميل'}${rangeNote} [${maxH}p] (${sizeMB.toFixed(1)} MB)`
           });
         }
 
@@ -925,7 +1012,6 @@ async function startBot() {
       await showVideoCardsPage(0);
     };
 
-    // 1. فحص الحالة
     if (/^(حالة|فحص|ping|تيست)$/i.test(text)) {
       const aiStatus = process.env.GEMINI_API_KEY ? 'مفعّل ✅' : 'غير مضاف';
       const cookieStatus = HAS_COOKIES ? 'مفعّلة ✅' : 'غير مضافة';
@@ -941,14 +1027,12 @@ async function startBot() {
       return;
     }
 
-    // 2. مسح رسائل القائمة
     if (/^(مسح|تنظيف)$/i.test(text)) {
       await cleanSearchMessages([msg.key]);
       await reply({ text: '🧹 تم تنظيف رسائل القائمة.' });
       return;
     }
 
-    // 3. عرض المزيد من النتائج أو المقترحات
     if (/^(المزيد|بعد|التالي)$/i.test(text) && searchCache.results.length > 0) {
       searchSessionKeys.push(msg.key);
       const nextPage = searchCache.page + 1;
@@ -961,7 +1045,6 @@ async function startBot() {
       return;
     }
 
-    // 4. الصفحة الرئيسية / مقترحات خوارزمية يوتيوب
     if (/^(مقترحات|المقترحات|الرئيسية|تصفح|اقترحلي|اقترح)$/i.test(text)) {
       searchSessionKeys = [msg.key];
       await reply({ text: '📺 جاري تجهيز مقترحات يوتيوب المخصصة لك...' }, true);
@@ -975,7 +1058,6 @@ async function startBot() {
       return;
     }
 
-    // 5. تدريب الخوارزمية على المحتوى الذي يعجبك (عجبني 2 / هذا تمام 2)
     const likeMatch = text.match(/^(?:عجبني|هذا تمام|تمام|ممتاز)\s*([1-9]|1[0-2])$/i);
     if (likeMatch && searchCache.results.length > 0) {
       const idx = parseInt(likeMatch[1], 10) - 1;
@@ -987,7 +1069,6 @@ async function startBot() {
       return;
     }
 
-    // 6. الاشتراك الحقيقي في قناة يوتيوب وتفعيل الإشعارات
     const subMatch = text.match(/^(?:اشتراك|اشترك)\s+(.+)$/i);
     if (subMatch) {
       const target = subMatch[1].trim();
@@ -997,7 +1078,6 @@ async function startBot() {
       let channelName = '';
       let latestVideoId = '';
 
-      // إذا كتب رقم فيديو من القائمة الحالية (مثلاً: اشتراك 2)
       const numPick = target.match(/^([1-9]|1[0-2])$/);
       if (numPick && searchCache.results[parseInt(numPick[1], 10) - 1]) {
         const picked = searchCache.results[parseInt(numPick[1], 10) - 1];
@@ -1068,7 +1148,6 @@ async function startBot() {
       return;
     }
 
-    // 7. عرض قائمة القنوات المشترك بها
     if (/^(قنواتي|اشتراكاتي|القنوات)$/i.test(text)) {
       if (!subscriptions.length) {
         return reply({ text: '📭 لم تشترك في أي قناة بعد.\nللاشتراك أرسل: *اشتراك اسم القناة* أو *اشتراك 1* بعد البحث.' });
@@ -1080,7 +1159,6 @@ async function startBot() {
       return;
     }
 
-    // 8. إلغاء الاشتراك من قناة
     const unsubMatch = text.match(/^(?:الغاء اشتراك|إلغاء اشتراك|حذف قناة)\s+(.+)$/i);
     if (unsubMatch) {
       const q = unsubMatch[1].trim();
@@ -1098,7 +1176,6 @@ async function startBot() {
       return;
     }
 
-    // 9. فحص القنوات يدوياً الآن
     if (/^(فحص القنوات|تحديث القنوات)$/i.test(text)) {
       if (!subscriptions.length) return reply({ text: 'لا توجد قنوات مشترك بها حالياً.' });
       await reply({ text: '🔎 جاري فحص القنوات المشترك بها...' });
@@ -1106,29 +1183,35 @@ async function startBot() {
       return;
     }
 
-    // 10. اختيار رقم من القائمة (1 إلى 12)
-    const pickMatch = text.match(/^([1-9]|1[0-2])(?:\s*([عفقصك]|360|480|720|1080|صوت|mp3|عالي|عالية|فول|ضعيف|مقسم|اجزاء|أجزاء|كامل)(?:\s+(?:360|480|720|1080|صوت|mp3|عالي|عالية|فول|ضعيف|مقسم|اجزاء|أجزاء|كامل|[عفقصك]))*)?$/i);
+    // اختيار رقم من القائمة (يدعم أيضاً القص الزمني مثل: 1 اول 3 ساعات)
+    const pickMatch = text.match(/^([1-9]|1[0-2])(?:\s+(.+))?$/);
     if (pickMatch) {
-      if (!searchCache.results.length) {
-        return reply({ text: 'قائمة البحث فارغة حالياً، اكتب اسم الفيديو للبحث أولاً.' });
-      }
-      const idx = parseInt(pickMatch[1], 10) - 1;
-      const item = searchCache.results[idx];
-      if (!item) return reply({ text: 'رقم غير موجود في القائمة.' });
+      const restText = (pickMatch[2] || '').trim();
+      const isPickCommand =
+        !restText ||
+        /^(?:[عفقصك]|360|480|720|1080|صوت|mp3|عالي|عالية|فول|ضعيف|مقسم|اجزاء|أجزاء|كامل|اول|أول|من|\d{1,2}:\d{2})/i.test(restText);
 
-      const restText = text.slice(pickMatch[1].length);
-      const options = parseModifiers(restText);
-      await sendMedia(`https://www.youtube.com/watch?v=${item.id}`, options, item, msg.key);
-      return;
+      if (isPickCommand) {
+        if (!searchCache.results.length) {
+          return reply({ text: 'قائمة البحث فارغة حالياً، اكتب اسم الفيديو للبحث أولاً.' });
+        }
+        const idx = parseInt(pickMatch[1], 10) - 1;
+        const item = searchCache.results[idx];
+        if (!item) return reply({ text: 'رقم غير موجود في القائمة.' });
+
+        const options = parseModifiers(restText);
+        await sendMedia(`https://www.youtube.com/watch?v=${item.id}`, options, item, msg.key);
+        return;
+      }
     }
 
-    // 11. اكتشاف أي رابط مباشر أو رابط موقع فيديو/أفلام
+    // اكتشاف أي رابط مباشر أو رابط موقع فيديو/بثوث (Kick, YouTube, TikTok, إلخ)
     const urlMatch = text.match(/(https?:\/\/[^\s]+)/i);
     if (urlMatch) {
       const cleanUrl = urlMatch[1].replace(/[)>\]"']+$/, '');
       const surroundingText = text.replace(urlMatch[1], ' ').trim();
       const isDirectExtension = /\.(zip|rar|7z|apk|ipa|pdf|exe|dmg|iso|mp3|m4a|wav|aac|ogg|flac|mp4|mkv|avi|mov|webm|ts)(\?.*)?$/i.test(cleanUrl);
-      const isKnownVideoSite = /(?:youtube\.com|youtu\.be|tiktok\.com|instagram\.com|facebook\.com|fb\.watch|twitter\.com|x\.com|vimeo\.com|dailymotion\.com|twitch\.tv|soundcloud\.com|t\.me)/i.test(cleanUrl);
+      const isKnownVideoSite = /(?:youtube\.com|youtu\.be|kick\.com|tiktok\.com|instagram\.com|facebook\.com|fb\.watch|twitter\.com|x\.com|vimeo\.com|dailymotion\.com|twitch\.tv|soundcloud\.com|t\.me)/i.test(cleanUrl);
 
       if (isDirectExtension && !isKnownVideoSite) {
         const urlName = decodeURIComponent(path.basename(new URL(cleanUrl).pathname) || 'download.bin');
@@ -1154,7 +1237,6 @@ async function startBot() {
       return;
     }
 
-    // 12. جلب آخر فيديو مباشرة
     if (/^(اخر|آخر)\s+فيديو\s+/i.test(text) || /الفيديو\s+(الاخير|الأخير)/i.test(text)) {
       const query = text
         .replace(/^(اخر|آخر)\s+فيديو\s+/i, '')
@@ -1169,7 +1251,6 @@ async function startBot() {
       return;
     }
 
-    // 13. الذكاء الاصطناعي الشامل + التوجيه الذكي بين (سؤال عام) و (بحث يوتيوب)
     const isExplicitAi = /^(?:ذكاء|سؤال|اسأل|ai)\s+/i.test(text);
     const isExplicitYt = /^(?:بحث|يوتيوب|فيديو|اغنية|أغنية|حلقة|مقطع)\s+/i.test(text);
 
@@ -1187,7 +1268,7 @@ async function startBot() {
         `القواعد:\n` +
         `- إذا كانت الرسالة سؤالاً عاماً، طلب كتابة، ترجمة، برمجة، معلومة، أو دردشة: اجعل type="chat" واكتب الإجابة الكاملة الوافية باللغة العربية في "reply".\n` +
         `- إذا كانت الرسالة اسم فنان، أغنية، مسلسل، فيلم، قناة، أو بحث عن فيديو: اجعل type="search" واكتب عبارة البحث في "query".\n` +
-        `- إذا طلب تحميل رقم من القائمة (مثل "حمل الثاني صوت" أو "رقم 1 دقة عالية وقسمه"): اجعل type="pick" وحدد index و quality و splitMode.\n` +
+        `- إذا طلب تحميل رقم من القائمة: اجعل type="pick" وحدد index و quality و splitMode.\n` +
         `رسالة المستخدم: "${text}"`,
         { jsonMode: true, timeoutMs: 12000 }
       );
@@ -1217,7 +1298,6 @@ async function startBot() {
       }
     }
 
-    // 14. البحث الافتراضي في يوتيوب
     await executeSearch(text);
   });
 }
