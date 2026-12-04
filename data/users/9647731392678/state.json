@@ -1,0 +1,22 @@
+{
+  "chatMode": false,
+  "subscriptions": [],
+  "interests": {
+    "channels": [],
+    "history": []
+  },
+  "seenReels": [],
+  "searchCache": {
+    "results": [],
+    "page": 0,
+    "query": "",
+    "mode": "search"
+  },
+  "pendingMenu": {
+    "type": "main_menu"
+  },
+  "reelsQueue": {
+    "yt": [],
+    "tt": []
+  }
+}
