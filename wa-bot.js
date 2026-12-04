@@ -6,7 +6,6 @@ const {
   downloadMediaMessage
 } = require('@whiskeysockets/baileys');
 const pino = require('pino');
-const qrcode = require('qrcode-terminal');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -19,14 +18,15 @@ process.on('uncaughtException', (err) => console.error('[UNCAUGHT]', err.message
 process.on('unhandledRejection', (err) => console.error('[UNHANDLED]', err?.message || err));
 
 // ============================================================
-// 👑 قائمة الأرقام المصرّح لها باستخدام البوت (بصيغة دولية بدون + أو أصفار)
-// مثال: const INITIAL_ALLOWED_NUMBERS = ['9647701234567', '9647809876543'];
+// 👑 قائمة الأرقام الإضافية (اختياري - تضاف تلقائياً مع سيكرت ALLOWED_PHONES)
 // ============================================================
-const INITIAL_ALLOWED_NUMBERS = [
-  // أضف الأرقام هنا أو أضفها لاحقاً من داخل الواتساب بأمر: اضف رقم 96477...
-];
+const INITIAL_ALLOWED_NUMBERS = [];
 
 const ADMIN_PHONE = (process.env.ADMIN_PHONE || '').replace(/\D/g, '');
+const ENV_ALLOWED = (process.env.ALLOWED_PHONES || '')
+  .split(/[,;\s]+/)
+  .map((n) => n.replace(/\D/g, ''))
+  .filter(Boolean);
 
 const PORT = process.env.PORT || 7860;
 http.createServer((req, res) => {
@@ -61,6 +61,7 @@ function writeJson(filePath, data) {
 let allowedUsers = Array.from(
   new Set([
     ...(ADMIN_PHONE ? [ADMIN_PHONE] : []),
+    ...ENV_ALLOWED,
     ...INITIAL_ALLOWED_NUMBERS.map((n) => String(n).replace(/\D/g, '')).filter(Boolean),
     ...readJson(ALLOWED_FILE, [])
   ])
@@ -81,7 +82,6 @@ function isAdminUser(phone) {
   return allowedUsers[0] === phone;
 }
 
-// إدارة بيانات وكوكيز كل مستخدم بشكل مستقل تماماً
 function getUserDir(phone) {
   const dir = path.join(USERS_DIR, phone);
   fs.mkdirSync(dir, { recursive: true });
@@ -1516,7 +1516,6 @@ async function processMediaDownloadWhatsApp(sock, jid, phone, { url, title = '',
     const durationSec = await getVideoDurationSec(outFile);
     const safeTitle = (title || 'video').replace(/[\\/:*?"<>|]/g, '_');
 
-    // واتساب يدعم إرسال الفيديو المباشر لحد ~64MB، أما إذا أكبر فنرسله كمستند (Document) كامل بدون أي تقسيم (لحد 2GB)
     if (splitMode === 'split' && durationSec > 1800) {
       splitFiles = await splitVideoFile(outFile, 1800, id);
       for (let i = 0; i < splitFiles.length; i++) {
@@ -1642,8 +1641,10 @@ function getMainMenuText(phone) {
 }
 
 // =========================================================================
-// 4. تشغيل اتصال WhatsApp Baileys ومعالجة الرسائل
+// 4. تشغيل اتصال WhatsApp Baileys مع كود الربط الرقمي (8 أرقام) بدون QR
 // =========================================================================
+let pairingCodeRequested = false;
+
 async function startWhatsAppBot() {
   const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
   const { version } = await fetchLatestBaileysVersion();
@@ -1659,21 +1660,39 @@ async function startWhatsAppBot() {
 
   sock.ev.on('creds.update', saveCreds);
 
-  sock.ev.on('connection.update', (update) => {
-    const { connection, lastDisconnect, qr } = update;
-    if (qr) {
-      console.log('\n==================================================');
-      console.log('📱 امسح رمز QR التالي من تطبيق واتساب (الأجهزة المرتبطة):');
-      console.log('==================================================\n');
-      qrcode.generate(qr, { small: true });
+  // طلب كود الربط الرقمي (Pairing Code) تلقائياً إذا لم يكن الحساب مربوطاً بعد
+  if (!sock.authState.creds.registered && !pairingCodeRequested) {
+    pairingCodeRequested = true;
+    const targetLinkPhone = ADMIN_PHONE || allowedUsers[0] || '';
+    if (targetLinkPhone) {
+      setTimeout(async () => {
+        try {
+          const code = await sock.requestPairingCode(targetLinkPhone);
+          const formattedCode = code?.match(/.{1,4}/g)?.join('-') || code;
+          console.log('\n==================================================');
+          console.log(`🔑 كود ربط الواتساب (Pairing Code) للرقم ${targetLinkPhone}:`);
+          console.log(`👉  [ ${formattedCode} ]  👈`);
+          console.log('افتح واتساب بموبايلك -> الأجهزة المرتبطة -> ربط جهاز -> الربط برقم الهاتف بدلاً من ذلك -> واكتب الكود أعلاه.');
+          console.log('==================================================\n');
+        } catch (err) {
+          console.error('[PAIRING_CODE_ERR]', err.message);
+          pairingCodeRequested = false;
+        }
+      }, 4000);
+    } else {
+      console.error('⚠️ أضف سيكرت ADMIN_PHONE في GitHub Secrets لطباعة كود الربط الرقمي!');
     }
+  }
+
+  sock.ev.on('connection.update', (update) => {
+    const { connection, lastDisconnect } = update;
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode;
       console.log('[WA_CONN_CLOSED] Code:', code);
       if (code !== DisconnectReason.loggedOut) {
         setTimeout(startWhatsAppBot, 3000);
       } else {
-        console.log('⚠️ تم تسجيل الخروج من واتساب. احذف مجلد data/wa_session وأعد الربط.');
+        console.log('⚠️ تم تسجيل الخروج من واتساب. احذف مجلد data/wa_session وأعد التشغيل.');
       }
     } else if (connection === 'open') {
       console.log('✅ WhatsApp Bot Connected Successfully 24/7!');
@@ -1705,9 +1724,7 @@ async function startWhatsAppBot() {
 
         const st = getUserState(phone);
 
-        // -------------------------------------------------------------
         // أ. استقبال الملفات (كوكيز المستخدم أو ملازم PDF للترجمة)
-        // -------------------------------------------------------------
         const docMsg = msgContent.documentMessage;
         const imgMsg = msgContent.imageMessage;
 
@@ -1717,7 +1734,6 @@ async function startWhatsAppBot() {
           const lowerName = docName.toLowerCase();
           const lowerCaption = text.toLowerCase();
 
-          // التحقق هل الملف المرفوع هو ملف كوكيز خاص بالمستخدم
           const isCookieUpload =
             lowerName.endsWith('.txt') &&
             (lowerCaption.includes('كوكيز') || lowerCaption.includes('cookie') || lowerName.includes('cookie'));
@@ -1734,7 +1750,6 @@ async function startWhatsAppBot() {
             continue;
           }
 
-          // وإلا: اعتبار المستند ملزمة/ملف للترجمة إلى PDF
           if (!process.env.GEMINI_API_KEY) {
             await sock.sendMessage(jid, { text: '⚠️ مفتاح الذكاء الاصطناعي (GEMINI_API_KEY) غير مضاف.' });
             continue;
@@ -1802,9 +1817,7 @@ async function startWhatsAppBot() {
 
         if (!text) continue;
 
-        // -------------------------------------------------------------
-        // ب. أوامر إدارة المستخدمين للأدمن (إضافة / حذف أرقام بلا حدود)
-        // -------------------------------------------------------------
+        // ب. أوامر إدارة المستخدمين للأدمن
         if (isAdminUser(phone)) {
           const addNumMatch = text.match(/^(?:اضف رقم|أضف رقم|اضافة رقم|إضافة رقم)\s+(\+?[\d\s-]+)$/i);
           if (addNumMatch) {
@@ -1843,9 +1856,7 @@ async function startWhatsAppBot() {
           }
         }
 
-        // -------------------------------------------------------------
         // ج. العودة للقائمة الرئيسية
-        // -------------------------------------------------------------
         if (/^(0|رجوع|خروج|القائمة|القائمه|الرئيسية|الرئيسيه|ابدأ|ابدا|start|menu)$/i.test(text)) {
           st.chatMode = false;
           st.pendingMenu = { type: 'main_menu' };
@@ -1854,20 +1865,16 @@ async function startWhatsAppBot() {
           continue;
         }
 
-        // -------------------------------------------------------------
         // د. معالجة أي رابط أولاً (سحب ملفات 2GB أو خيارات فيديو)
-        // -------------------------------------------------------------
         const urlMatch = text.match(/(https?:\/\/[^\s]+)/i);
         if (urlMatch) {
           const cleanUrl = urlMatch[1].replace(/[)>\]"']+$/, '');
           const surroundingText = text.replace(urlMatch[1], ' ').trim();
           const options = parseModifiers(surroundingText);
 
-          // 1. سحب أي ملف مباشر (APK, PDF, ZIP, Pixeldrain, MediaFire...)
           const downloadedAsFile = await tryAnalyzeAndDownloadAnyFile(sock, jid, cleanUrl);
           if (downloadedAsFile) continue;
 
-          // 2. إذا حدد الدقة أو القص الزمني بجانب الرابط
           if (options.hasExplicitQuality || options.section || options.splitMode === 'split' || options.splitMode === 'full') {
             await processMediaDownloadWhatsApp(sock, jid, phone, {
               url: cleanUrl,
@@ -1879,7 +1886,6 @@ async function startWhatsAppBot() {
             continue;
           }
 
-          // 3. فحص الرابط كفيديو وإرسال قائمة الأرقام
           await sock.sendMessage(jid, { text: '🔎 جاي أفحص الرابط وأجهزلك خياراته...' });
           let linkTitle = '';
           let linkDur = 0;
@@ -1919,9 +1925,7 @@ async function startWhatsAppBot() {
           continue;
         }
 
-        // -------------------------------------------------------------
         // هـ. معالجة الردود الرقمية التفاعلية للقوائم النشطة
-        // -------------------------------------------------------------
         if (/^\d{1,2}$/.test(text) && st.pendingMenu) {
           const choice = parseInt(text, 10);
           const menu = st.pendingMenu;
@@ -2107,9 +2111,7 @@ async function startWhatsAppBot() {
           }
         }
 
-        // -------------------------------------------------------------
         // و. وضع دردشة جمناي المستمرة
-        // -------------------------------------------------------------
         if (st.chatMode) {
           const aiReply = await askGemini(
             `أنت مساعد ذكي ودود تتحدث باللهجة العراقية المهذبة والواضحة (أو بالإنجليزية إذا طلب المستخدم شرحاً دراسياً أو كوداً برمجياً). أجب بدقة:\n${text}`,
@@ -2119,9 +2121,7 @@ async function startWhatsAppBot() {
           continue;
         }
 
-        // -------------------------------------------------------------
-        // ز. أوامر نصية سريعة (قنوات، اشتراك، ريلز، بحث، جمناي)
-        // -------------------------------------------------------------
+        // ز. أوامر نصية سريعة
         if (/^(ريلز|شورتس|كلبلي)$/i.test(text)) {
           st.pendingMenu = { type: 'reels_platform' };
           saveUserState(phone, st);
@@ -2196,7 +2196,6 @@ async function startWhatsAppBot() {
           continue;
         }
 
-        // التوجيه الذكي لرسائل النص العادية (دردشة أو بحث يوتيوب)
         let searchQuery = text.replace(/^(?:بحث|يوتيوب|دورلي|ابحث)\s+/i, '').trim();
         if (!/^(?:بحث|يوتيوب|دورلي|ابحث)\s+/i.test(text) && process.env.GEMINI_API_KEY) {
           const routerRaw = await askGemini(
