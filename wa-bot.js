@@ -1702,16 +1702,20 @@ async function startWhatsAppBot() {
   });
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return;
-
     for (const msg of messages) {
       try {
         if (!msg.message) continue;
+
         const jid = msg.key.remoteJid;
         if (!jid || jid.endsWith('@g.us') || jid === 'status@broadcast') continue;
 
-        const phone = normalizePhone(jid);
-        if (!phone || !isUserAllowed(phone)) continue;
+        // استخراج الرقم الحقيقي سواء كان @s.whatsapp.net أو @lid
+        const rawSender = msg.key.participant || msg.key.senderPn || jid;
+        let phone = normalizePhone(rawSender);
+
+        if (jid.endsWith('@lid') && msg.key.senderPn) {
+          phone = normalizePhone(msg.key.senderPn);
+        }
 
         const msgContent = msg.message.ephemeralMessage?.message || msg.message.viewOnceMessage?.message || msg.message;
         const text = (
@@ -1722,7 +1726,23 @@ async function startWhatsAppBot() {
           ''
         ).trim();
 
-        const st = getUserState(phone);
+        // تجاهل ردود البوت نفسه الصادرة حتى لا يدخل بحلقة تكرار
+        if (msg.key.fromMe) {
+          const isBotReply = /^(🏠|⏳|✅|❌|🔎|📄|🖼️|🎬|📺|🔔|💬|🍪|🟢|👥|📦|⚙️|👍|🗑️|⚠️|🌐|📥|🎵|🤖|💡)/.test(text);
+          if (isBotReply || !jid.includes(ADMIN_PHONE)) continue;
+        }
+
+        console.log(`[INCOMING] type=${type} jid=${jid} phone=${phone} fromMe=${msg.key.fromMe} text="${text.slice(0, 40)}"`);
+
+        // السماح بالمرور إذا كان الرقم بالقائمة أو إذا كان الجلسة بصيغة @lid لمستخدم مسموح
+        const allowed = isUserAllowed(phone) || (jid.endsWith('@lid') && allowedUsers.length > 0);
+        if (!allowed) {
+          console.log(`[IGNORED] الرقم ${phone} غير موجود في قائمة المسموح لهم.`);
+          continue;
+        }
+
+        const effectivePhone = isUserAllowed(phone) ? phone : (ADMIN_PHONE || allowedUsers[0]);
+        const st = getUserState(effectivePhone);
 
         // أ. استقبال الملفات (كوكيز المستخدم أو ملازم PDF للترجمة)
         const docMsg = msgContent.documentMessage;
@@ -1741,7 +1761,7 @@ async function startWhatsAppBot() {
           if (isCookieUpload) {
             const buf = await downloadMediaMessage(msg, 'buffer', {}, { logger: pino({ level: 'silent' }) });
             const isTikTokCookie = lowerCaption.includes('تيك') || lowerCaption.includes('tiktok') || lowerName.includes('tt') || lowerName.includes('tiktok');
-            const targetCookieFile = path.join(getUserDir(phone), isTikTokCookie ? 'tt_cookies.txt' : 'yt_cookies.txt');
+            const targetCookieFile = path.join(getUserDir(effectivePhone), isTikTokCookie ? 'tt_cookies.txt' : 'yt_cookies.txt');
             fs.writeFileSync(targetCookieFile, buf);
 
             await sock.sendMessage(jid, {
@@ -1766,7 +1786,7 @@ async function startWhatsAppBot() {
             fileName: docName,
             mimeType
           };
-          saveUserState(phone, st);
+          saveUserState(effectivePhone, st);
 
           await sock.sendMessage(jid, {
             text:
@@ -1800,7 +1820,7 @@ async function startWhatsAppBot() {
             fileName,
             mimeType: imgMsg.mimetype || 'image/jpeg'
           };
-          saveUserState(phone, st);
+          saveUserState(effectivePhone, st);
 
           await sock.sendMessage(jid, {
             text:
@@ -1818,7 +1838,7 @@ async function startWhatsAppBot() {
         if (!text) continue;
 
         // ب. أوامر إدارة المستخدمين للأدمن
-        if (isAdminUser(phone)) {
+        if (isAdminUser(effectivePhone)) {
           const addNumMatch = text.match(/^(?:اضف رقم|أضف رقم|اضافة رقم|إضافة رقم)\s+(\+?[\d\s-]+)$/i);
           if (addNumMatch) {
             const newPhone = addNumMatch[1].replace(/\D/g, '');
@@ -1860,8 +1880,8 @@ async function startWhatsAppBot() {
         if (/^(0|رجوع|خروج|القائمة|القائمه|الرئيسية|الرئيسيه|ابدأ|ابدا|start|menu)$/i.test(text)) {
           st.chatMode = false;
           st.pendingMenu = { type: 'main_menu' };
-          saveUserState(phone, st);
-          await sock.sendMessage(jid, { text: getMainMenuText(phone) });
+          saveUserState(effectivePhone, st);
+          await sock.sendMessage(jid, { text: getMainMenuText(effectivePhone) });
           continue;
         }
 
@@ -1876,7 +1896,7 @@ async function startWhatsAppBot() {
           if (downloadedAsFile) continue;
 
           if (options.hasExplicitQuality || options.section || options.splitMode === 'split' || options.splitMode === 'full') {
-            await processMediaDownloadWhatsApp(sock, jid, phone, {
+            await processMediaDownloadWhatsApp(sock, jid, effectivePhone, {
               url: cleanUrl,
               quality: options.quality,
               splitMode: options.splitMode,
@@ -1891,7 +1911,7 @@ async function startWhatsAppBot() {
           let linkDur = 0;
           try {
             const infoRaw = await runYtDlp([cleanUrl, '--dump-json', '--skip-download'], {
-              phone,
+              phone: effectivePhone,
               cookieType: /youtube\.com|youtu\.be/i.test(cleanUrl) ? 'yt' : (/tiktok\.com/i.test(cleanUrl) ? 'tt' : 'none'),
               extraArgs: ['--impersonate', 'chrome'],
               timeoutMs: 20000
@@ -1907,7 +1927,7 @@ async function startWhatsAppBot() {
             title: linkTitle || cleanUrl,
             duration: linkDur
           };
-          saveUserState(phone, st);
+          saveUserState(effectivePhone, st);
 
           const durNote = linkDur ? `\n⏱ المدة: ${formatDuration(linkDur)}` : '';
           await sock.sendMessage(jid, {
@@ -1933,7 +1953,7 @@ async function startWhatsAppBot() {
           if (menu.type === 'main_menu') {
             if (choice === 1) {
               st.pendingMenu = { type: 'reels_platform' };
-              saveUserState(phone, st);
+              saveUserState(effectivePhone, st);
               await sock.sendMessage(jid, {
                 text: `🎬 *قسم الريلز والشورتس*\nاختار المنصة:\n*1* ⬅️ يوتيوب Shorts\n*2* ⬅️ تيك توك For You\n*0* ⬅️ رجوع`
               });
@@ -1941,10 +1961,10 @@ async function startWhatsAppBot() {
             }
             if (choice === 2) {
               await sock.sendMessage(jid, { text: '📺 جاي أجهزلك مقترحات يوتيوب على ذوقك...' });
-              const feedItems = await buildYouTubeRecommendations(phone);
+              const feedItems = await buildYouTubeRecommendations(effectivePhone);
               st.searchCache = { results: feedItems, page: 0, query: 'مقترحات', mode: 'feed' };
               st.pendingMenu = { type: 'search_results' };
-              saveUserState(phone, st);
+              saveUserState(effectivePhone, st);
               const listText = feedItems.map((v, i) => `*${i + 1}.* ${v.title}\n   📺 ${v.uploader} | ⏱ ${formatDuration(v.duration)}`).join('\n\n');
               await sock.sendMessage(jid, {
                 text: `📺 *مقترحات يوتيوب لك:*\n\n${listText}\n\n👇 رد برقم الفيديو (1-${feedItems.length}) لاختيار الدقة، أو *0* للرئيسية:`
@@ -1968,7 +1988,7 @@ async function startWhatsAppBot() {
             if (choice === 4) {
               st.chatMode = true;
               st.pendingMenu = null;
-              saveUserState(phone, st);
+              saveUserState(effectivePhone, st);
               await sock.sendMessage(jid, {
                 text: '💬 *دخلت وضع دردشة جمناي (Gemini Pro)!*\nاسألني أي سؤال دراسي أو برمجي أو عام، وللخروج اكتب *0*.'
               });
@@ -1997,12 +2017,12 @@ async function startWhatsAppBot() {
               continue;
             }
             if (choice === 7) {
-              const hasYt = Boolean(getUserYtCookiesPath(phone));
-              const hasTt = Boolean(getUserTtCookiesPath(phone));
+              const hasYt = Boolean(getUserYtCookiesPath(effectivePhone));
+              const hasTt = Boolean(getUserTtCookiesPath(effectivePhone));
               await sock.sendMessage(jid, {
                 text:
                   `🟢 *حالة البوت وحسابك الشخصي:*\n` +
-                  `📱 رقمك: \`${phone}\`\n` +
+                  `📱 رقمك: \`${effectivePhone}\`\n` +
                   `📦 حد الملفات: 2000 MB (2 GB) كامل بدون تقسيم ✅\n` +
                   `🍪 كوكيز يوتيوب الخاص بك: ${hasYt ? 'مفعّل ✅' : 'غير مرفوع ❌'}\n` +
                   `🎵 كوكيز تيك توك الخاص بك: ${hasTt ? 'مفعّل ✅' : 'غير مرفوع ❌'}\n` +
@@ -2014,14 +2034,14 @@ async function startWhatsAppBot() {
           }
 
           if (menu.type === 'reels_platform') {
-            if (choice === 1) return sendNextReelWhatsApp(sock, jid, phone, 'yt');
-            if (choice === 2) return sendNextReelWhatsApp(sock, jid, phone, 'tt');
+            if (choice === 1) return sendNextReelWhatsApp(sock, jid, effectivePhone, 'yt');
+            if (choice === 2) return sendNextReelWhatsApp(sock, jid, effectivePhone, 'tt');
           }
 
           if (menu.type === 'reel_nav') {
-            if (choice === 1) return sendNextReelWhatsApp(sock, jid, phone, menu.platform);
+            if (choice === 1) return sendNextReelWhatsApp(sock, jid, effectivePhone, menu.platform);
             if (choice === 2 && menu.item) {
-              recordUserInterest(phone, menu.item.title, menu.item.uploader);
+              recordUserInterest(effectivePhone, menu.item.title, menu.item.uploader);
               await sock.sendMessage(jid, { text: '👍 تم حفظ إعجابك، دز *1* للمقطع التالي.' });
               continue;
             }
@@ -2037,7 +2057,7 @@ async function startWhatsAppBot() {
             };
             if (modes[choice]) {
               st.pendingMenu = null;
-              saveUserState(phone, st);
+              saveUserState(effectivePhone, st);
               await processDocumentTranslationJob(sock, jid, menu, modes[choice]);
               continue;
             }
@@ -2054,7 +2074,7 @@ async function startWhatsAppBot() {
                 channelId: item.channelId,
                 duration: item.duration
               };
-              saveUserState(phone, st);
+              saveUserState(effectivePhone, st);
               await sock.sendMessage(jid, {
                 text:
                   `🎬 *${item.title}*\n` +
@@ -2076,11 +2096,11 @@ async function startWhatsAppBot() {
             if (choice === 6 && menu.channelId) {
               const subs = st.subscriptions || [];
               if (!subs.some((s) => s.channelId === menu.channelId)) {
-                const realOk = await subscribeRealYouTubeAccount(phone, menu.channelId);
+                const realOk = await subscribeRealYouTubeAccount(effectivePhone, menu.channelId);
                 const rssVids = await fetchChannelRssVideos(menu.channelId);
                 subs.push({ channelId: menu.channelId, channelName: menu.uploader, lastVideoId: rssVids[0]?.id || '', addedAt: Date.now() });
                 st.subscriptions = subs;
-                saveUserState(phone, st);
+                saveUserState(effectivePhone, st);
                 await sock.sendMessage(jid, {
                   text: `🔔 تم الاشتراك بقناة *${menu.uploader}*! ${realOk ? '(تم الاشتراك بحسابك الحقيقي + إشعارات واتساب)' : '(تم تفعيل إشعارات واتساب)'}`
                 });
@@ -2099,8 +2119,8 @@ async function startWhatsAppBot() {
             };
             if (qMap[choice]) {
               st.pendingMenu = null;
-              saveUserState(phone, st);
-              await processMediaDownloadWhatsApp(sock, jid, phone, {
+              saveUserState(effectivePhone, st);
+              await processMediaDownloadWhatsApp(sock, jid, effectivePhone, {
                 url: menu.url,
                 title: menu.title,
                 uploader: menu.uploader,
@@ -2124,7 +2144,7 @@ async function startWhatsAppBot() {
         // ز. أوامر نصية سريعة
         if (/^(ريلز|شورتس|كلبلي)$/i.test(text)) {
           st.pendingMenu = { type: 'reels_platform' };
-          saveUserState(phone, st);
+          saveUserState(effectivePhone, st);
           await sock.sendMessage(jid, {
             text: `🎬 اختار المنصة:\n*1* ⬅️ يوتيوب Shorts\n*2* ⬅️ تيك توك For You`
           });
@@ -2133,7 +2153,7 @@ async function startWhatsAppBot() {
 
         if (/^(فحص القنوات|تحديث القنوات)$/i.test(text)) {
           await sock.sendMessage(jid, { text: '🔎 جاي أفحص قنواتك...' });
-          await checkAllUsersSubscriptions(sock, phone);
+          await checkAllUsersSubscriptions(sock, effectivePhone);
           continue;
         }
 
@@ -2153,7 +2173,7 @@ async function startWhatsAppBot() {
             await sock.sendMessage(jid, { text: 'ما لكيت هاي القناة باشتراكاتك.' });
           } else {
             st.subscriptions = subs;
-            saveUserState(phone, st);
+            saveUserState(effectivePhone, st);
             await sock.sendMessage(jid, { text: `🗑️ تم إلغاء الاشتراك من قناة: *${removed.channelName}*` });
           }
           continue;
@@ -2163,7 +2183,7 @@ async function startWhatsAppBot() {
         if (explicitSubMatch) {
           const target = explicitSubMatch[1].trim();
           await sock.sendMessage(jid, { text: `⏳ جاي أدور على قناة "${target}" وأفعّل الاشتراك...` });
-          const items = await fetchYouTubeEntries(`ytsearch5:${target}`, 5, phone);
+          const items = await fetchYouTubeEntries(`ytsearch5:${target}`, 5, effectivePhone);
           const matched = items.find((it) => it.uploader.toLowerCase().includes(target.toLowerCase())) || items[0];
           if (!matched || !matched.channelId) {
             await sock.sendMessage(jid, { text: `❌ ما كدرت ألكه قناة بهذا الاسم ("${target}").` });
@@ -2174,11 +2194,11 @@ async function startWhatsAppBot() {
             await sock.sendMessage(jid, { text: `✅ إنت مشترك أصلاً بقناة *${matched.uploader}*.` });
             continue;
           }
-          const realOk = await subscribeRealYouTubeAccount(phone, matched.channelId);
+          const realOk = await subscribeRealYouTubeAccount(effectivePhone, matched.channelId);
           const rssVids = await fetchChannelRssVideos(matched.channelId);
-          subs.push({ channelId: matched.channelId, channelName: matched.uploader, lastVideoId: rssVids[0]?.id || matched.id, addedAt: Date.now() });
+          subs.push({ channelId: matched.channelId, channelName: menu.uploader, lastVideoId: rssVids[0]?.id || matched.id, addedAt: Date.now() });
           st.subscriptions = subs;
-          saveUserState(phone, st);
+          saveUserState(effectivePhone, st);
           await sock.sendMessage(jid, {
             text: `🔔 *تم الاشتراك بنجاح!*\n📺 القناة: *${matched.uploader}*\n${realOk ? 'تم الاشتراك بحسابك الحقيقي + إشعارات واتساب.' : 'تم تفعيل إشعارات واتساب.'}`
           });
@@ -2221,7 +2241,7 @@ async function startWhatsAppBot() {
         }
 
         await sock.sendMessage(jid, { text: `🔍 جاي أدور بيوتيوب على: "${searchQuery}"...` });
-        const { items, correctionNote } = await smartYouTubeSearch(searchQuery, 8, phone);
+        const { items, correctionNote } = await smartYouTubeSearch(searchQuery, 8, effectivePhone);
         if (!items.length) {
           await sock.sendMessage(jid, { text: `❌ ما لكيت نتائج لـ "${searchQuery}".` });
           continue;
@@ -2229,7 +2249,7 @@ async function startWhatsAppBot() {
 
         st.searchCache = { results: items, page: 0, query: searchQuery, mode: 'search' };
         st.pendingMenu = { type: 'search_results' };
-        saveUserState(phone, st);
+        saveUserState(effectivePhone, st);
 
         const cardsText = items
           .map((v, i) => `*${i + 1}.* ${v.title}\n   📺 ${v.uploader} | ⏱ ${formatDuration(v.duration)} | 📅 ${formatUploadDateExact(v)}`)
