@@ -18,7 +18,7 @@ process.on('uncaughtException', (err) => console.error('[UNCAUGHT]', err.message
 process.on('unhandledRejection', (err) => console.error('[UNHANDLED]', err?.message || err));
 
 // ============================================================
-// 👑 قائمة الأرقام الإضافية (اختياري - تضاف تلقائياً مع سيكرت ALLOWED_PHONES)
+// 👑 قائمة الأرقام الإضافية (تندمج تلقائياً مع سيكرت ALLOWED_PHONES)
 // ============================================================
 const INITIAL_ALLOWED_NUMBERS = [];
 
@@ -247,7 +247,7 @@ async function askGemini(prompt, { model = 'gemini-2.5-flash', jsonMode = false,
     const body = {
       contents: [{ parts }],
       generationConfig: {
-        temperature: 0.25,
+        temperature: 0.2,
         ...(jsonMode ? { responseMimeType: 'application/json' } : {})
       }
     };
@@ -271,6 +271,50 @@ async function askGemini(prompt, { model = 'gemini-2.5-flash', jsonMode = false,
       return await callModel('gemini-2.5-flash');
     }
     return null;
+  } catch (_) {
+    return null;
+  }
+}
+
+// =========================================================================
+// 🧠 العقل المركزي (Gemini Intent Router): يفهم أي لهجة وأي خطأ إملائي قبل التنفيذ
+// =========================================================================
+async function understandUserMessageWithGemini(rawText, { isAdmin = false, hasPendingMenu = false, chatMode = false } = {}) {
+  if (!process.env.GEMINI_API_KEY) return null;
+
+  const systemPrompt =
+    `أنت العقل المدبر لبوت واتساب عراقي ذكي شامل. مهمتك تحليل رسالة المستخدم مهما كانت لهجته (عراقية، فصحى، إنكليزية) أو أخطاؤه الإملائية (مثلاً: "قائمه"، "قائمة"، "افتحلي المنيو"، "اريد اشوف ريلز"، "شنو مقترحاتي"، "سولف وياي"، "دورلي اغنية..."، "حمل هذا الرابط..."، "اشترك بقناة..."، "اضف رقم...") وإرجاع JSON دقيق يحدد الأمر المطلوب تنفيذه.\n\n` +
+    `الأوامر (action) المتاحة فقط:\n` +
+    `1. "main_menu": إذا طلب القائمة الرئيسية، البداية، الأوامر، المنيو، أو الرجوع (مثل: قائمة، قائمه، القائمة، ابدأ، ابدا، منيو، رجوع، خروج، شنو تكدر تسوي).\n` +
+    `2. "reels_menu": إذا طلب ريلز، شورتس، مقاطع قصيرة، كلبلي (إذا حدد يوتيوب ضع platform:"yt"، إذا حدد تيك توك ضع platform:"tt"، وإلا platform:"ask").\n` +
+    `3. "recommendations": إذا طلب مقترحات يوتيوب، فيديوهات على ذوقه، شنو نازل على ذوقي.\n` +
+    `4. "subscriptions_list": إذا طلب عرض قنواته المشترك بيها أو اشتراكاته.\n` +
+    `5. "subscriptions_check": إذا طلب فحص القنوات أو تحديث الاشتراكات لمعرفة الفيديوهات الجديدة.\n` +
+    `6. "subscribe_channel": إذا طلب الاشتراك بقناة معينة (ضع اسم القناة في target).\n` +
+    `7. "unsubscribe_channel": إذا طلب إلغاء الاشتراك من قناة أو حذف قناة (ضع اسم القناة أو رقمها في target).\n` +
+    `8. "chat_mode_on": إذا طلب تفعيل وضع الدردشة المستمرة أو السوالف مع جمناي (مثل: دردشة، سولف وياي، وضع الذكاء).\n` +
+    `9. "pdf_help": إذا سأل عن طريقة ترجمة الملازم والصور إلى PDF.\n` +
+    `10. "cookies_help": إذا سأل عن طريقة رفع الكوكيز (يوتيوب أو تيك توك).\n` +
+    `11. "bot_status": إذا سأل عن حالة البوت، حالة حسابه، أو هل الكوكيز شغال.\n` +
+    `12. "admin_add_phone": (للأدمن فقط) إذا طلب إضافة أو تفعيل رقم جديد (استخرج الأرقام فقط في target مثل "9647700000000").\n` +
+    `13. "admin_del_phone": (للأدمن فقط) إذا طلب حذف أو إيقاف رقم (استخرج الأرقام فقط في target).\n` +
+    `14. "admin_list_phones": (للأدمن فقط) إذا طلب عرض قائمة الأرقام أو المستخدمين المسموح لهم.\n` +
+    `15. "search_youtube": إذا كان يبحث عن فيديو، أغنية، مسلسل، حلقة، تلاوة، أو مقطع يوتيوب (صحح الأخطاء الإملائية في اسم البحث وضعه في target).\n` +
+    `16. "chat_reply": إذا كانت تحية (هلو، السلام عليكم، شلونك)، أو سؤال دراسي/برمجي/عام، أو استفسار عادي — اكتب الرد الذكي والمباشر باللهجة العراقية المهذبة في حقل reply.\n\n` +
+    `سياق إضافي: المستخدم أدمن=${isAdmin} | في وضع الدردشة=${chatMode}.\n` +
+    `أرجع JSON فقط بهذا الشكل:\n` +
+    `{"action":"...","target":"","platform":"ask","reply":""}\n\n` +
+    `رسالة المستخدم: "${rawText}"`;
+
+  const rawJson = await askGemini(systemPrompt, {
+    model: 'gemini-2.5-flash',
+    jsonMode: true,
+    timeoutMs: 12000
+  });
+
+  if (!rawJson) return null;
+  try {
+    return JSON.parse(rawJson);
   } catch (_) {
     return null;
   }
@@ -320,14 +364,6 @@ function normalizeTimestamp(ts) {
   if (parts.length === 2) return `00:${parts[0]}:${parts[1]}`;
   if (parts.length === 3) return `${parts[0]}:${parts[1]}:${parts[2]}`;
   return ts;
-}
-
-function formatViews(num) {
-  if (!num || isNaN(num)) return '';
-  const n = Number(num);
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
-  return String(n);
 }
 
 function formatUploadDateExact(v) {
@@ -1628,7 +1664,7 @@ function getMainMenuText(phone) {
   return (
     `🏠 *القائمة الرئيسية — بوت الواتساب الشامل*\n` +
     `🍪 كوكيزك: يوتيوب (${hasYt ? '✅' : '❌'}) | تيك توك (${hasTt ? '✅' : '❌'})\n\n` +
-    `👇 اختار رقم أو اكتب طلبك مباشرة:\n` +
+    `👇 اختار رقم أو اكتب طلبك بأي لهجة:\n` +
     `*1* ⬅️ 🎬 ريلز وشورتس (يوتيوب وتيك توك)\n` +
     `*2* ⬅️ 📺 مقترحات يوتيوب على ذوقك\n` +
     `*3* ⬅️ 🔔 اشتراكاتي وإشعارات القنوات\n` +
@@ -1641,9 +1677,11 @@ function getMainMenuText(phone) {
 }
 
 // =========================================================================
-// 4. تشغيل اتصال WhatsApp Baileys مع كود الربط الرقمي (8 أرقام) بدون QR
+// 4. تشغيل اتصال WhatsApp Baileys مع دعم مراسلة نفسك + كود الربط
 // =========================================================================
 let pairingCodeRequested = false;
+const msgRetryCounterCache = new Map();
+const sentMessagesStore = new Map();
 
 async function startWhatsAppBot() {
   const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
@@ -1655,12 +1693,17 @@ async function startWhatsAppBot() {
     printQRInTerminal: false,
     auth: state,
     browser: ['Ubuntu', 'Chrome', '131.0.0'],
-    markOnlineOnConnect: true
+    markOnlineOnConnect: true,
+    syncFullHistory: false,
+    msgRetryCounterCache,
+    getMessage: async (key) => {
+      const stored = sentMessagesStore.get(key.id);
+      return stored || { conversation: '' };
+    }
   });
 
   sock.ev.on('creds.update', saveCreds);
 
-  // طلب كود الربط الرقمي (Pairing Code) تلقائياً إذا لم يكن الحساب مربوطاً بعد
   if (!sock.authState.creds.registered && !pairingCodeRequested) {
     pairingCodeRequested = true;
     const targetLinkPhone = ADMIN_PHONE || allowedUsers[0] || '';
@@ -1672,15 +1715,12 @@ async function startWhatsAppBot() {
           console.log('\n==================================================');
           console.log(`🔑 كود ربط الواتساب (Pairing Code) للرقم ${targetLinkPhone}:`);
           console.log(`👉  [ ${formattedCode} ]  👈`);
-          console.log('افتح واتساب بموبايلك -> الأجهزة المرتبطة -> ربط جهاز -> الربط برقم الهاتف بدلاً من ذلك -> واكتب الكود أعلاه.');
           console.log('==================================================\n');
         } catch (err) {
           console.error('[PAIRING_CODE_ERR]', err.message);
           pairingCodeRequested = false;
         }
       }, 4000);
-    } else {
-      console.error('⚠️ أضف سيكرت ADMIN_PHONE في GitHub Secrets لطباعة كود الربط الرقمي!');
     }
   }
 
@@ -1691,25 +1731,40 @@ async function startWhatsAppBot() {
       console.log('[WA_CONN_CLOSED] Code:', code);
       if (code !== DisconnectReason.loggedOut) {
         setTimeout(startWhatsAppBot, 3000);
-      } else {
-        console.log('⚠️ تم تسجيل الخروج من واتساب. احذف مجلد data/wa_session وأعد التشغيل.');
       }
     } else if (connection === 'open') {
-      console.log('✅ WhatsApp Bot Connected Successfully 24/7!');
+      console.log('✅ WhatsApp Bot Connected Successfully 24/7! JID:', sock.user?.id);
       setTimeout(() => checkAllUsersSubscriptions(sock), 20000);
       setInterval(() => checkAllUsersSubscriptions(sock), 10 * 60 * 1000);
     }
   });
+
+  // حفظ رسائل البوت لمنع تكرارها أو فشل التشفير
+  const originalSendMessage = sock.sendMessage.bind(sock);
+  sock.sendMessage = async (jid, content, options) => {
+    const sent = await originalSendMessage(jid, content, options);
+    if (sent?.key?.id && sent?.message) {
+      sentMessagesStore.set(sent.key.id, sent.message);
+      if (sentMessagesStore.size > 500) {
+        const firstKey = sentMessagesStore.keys().next().value;
+        sentMessagesStore.delete(firstKey);
+      }
+    }
+    return sent;
+  };
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     for (const msg of messages) {
       try {
         if (!msg.message) continue;
 
+        // إذا كانت الرسالة صادرة من البوت نفسه (مخزنة بـ sentMessagesStore) تجاهلها فوراً
+        if (msg.key.id && sentMessagesStore.has(msg.key.id)) continue;
+
         const jid = msg.key.remoteJid;
         if (!jid || jid.endsWith('@g.us') || jid === 'status@broadcast') continue;
 
-        // استخراج الرقم الحقيقي سواء كان @s.whatsapp.net أو @lid
+        const botOwnPhone = normalizePhone(sock.user?.id || ADMIN_PHONE);
         const rawSender = msg.key.participant || msg.key.senderPn || jid;
         let phone = normalizePhone(rawSender);
 
@@ -1726,22 +1781,27 @@ async function startWhatsAppBot() {
           ''
         ).trim();
 
-        // تجاهل ردود البوت نفسه الصادرة حتى لا يدخل بحلقة تكرار
+        // السماح لصاحب حساب البوت نفسه بمراسلة نفسه (Message Yourself) وتجاهل ردود البوت فقط
         if (msg.key.fromMe) {
-          const isBotReply = /^(🏠|⏳|✅|❌|🔎|📄|🖼️|🎬|📺|🔔|💬|🍪|🟢|👥|📦|⚙️|👍|🗑️|⚠️|🌐|📥|🎵|🤖|💡)/.test(text);
-          if (isBotReply || !jid.includes(ADMIN_PHONE)) continue;
+          const isBotReply = /^(🏠|⏳|✅|❌|🔎|📄|🖼️|🎬|📺|🔔|💬|🍪|🟢|👥|📦|⚙️|👍|🗑️|⚠️|🌐|📥|🎵|🤖|💡|📭)/.test(text);
+          if (isBotReply) continue;
+          // إذا كنت تراسل شخصاً آخر من نفس حساب البوت، لا يتدخل البوت في محادثاتك الخاصة مع الناس
+          const targetChatPhone = normalizePhone(jid);
+          if (botOwnPhone && targetChatPhone !== botOwnPhone && !jid.endsWith('@lid')) {
+            continue;
+          }
+          if (botOwnPhone) phone = botOwnPhone;
         }
 
         console.log(`[INCOMING] type=${type} jid=${jid} phone=${phone} fromMe=${msg.key.fromMe} text="${text.slice(0, 40)}"`);
 
-        // السماح بالمرور إذا كان الرقم بالقائمة أو إذا كان الجلسة بصيغة @lid لمستخدم مسموح
-        const allowed = isUserAllowed(phone) || (jid.endsWith('@lid') && allowedUsers.length > 0);
+        const allowed = isUserAllowed(phone) || (jid.endsWith('@lid') && allowedUsers.length > 0) || (msg.key.fromMe && phone === botOwnPhone);
         if (!allowed) {
           console.log(`[IGNORED] الرقم ${phone} غير موجود في قائمة المسموح لهم.`);
           continue;
         }
 
-        const effectivePhone = isUserAllowed(phone) ? phone : (ADMIN_PHONE || allowedUsers[0]);
+        const effectivePhone = isUserAllowed(phone) ? phone : (botOwnPhone || ADMIN_PHONE || allowedUsers[0]);
         const st = getUserState(effectivePhone);
 
         // أ. استقبال الملفات (كوكيز المستخدم أو ملازم PDF للترجمة)
@@ -1780,12 +1840,7 @@ async function startWhatsAppBot() {
           const localPath = `/tmp/wa_src_${Date.now()}_${docName.replace(/[\\/:*?"<>|]/g, '_')}`;
           fs.writeFileSync(localPath, buf);
 
-          st.pendingMenu = {
-            type: 'doc_translate',
-            localPath,
-            fileName: docName,
-            mimeType
-          };
+          st.pendingMenu = { type: 'doc_translate', localPath, fileName: docName, mimeType };
           saveUserState(effectivePhone, st);
 
           await sock.sendMessage(jid, {
@@ -1814,12 +1869,7 @@ async function startWhatsAppBot() {
           const localPath = `/tmp/wa_src_${fileName}`;
           fs.writeFileSync(localPath, buf);
 
-          st.pendingMenu = {
-            type: 'doc_translate',
-            localPath,
-            fileName,
-            mimeType: imgMsg.mimetype || 'image/jpeg'
-          };
+          st.pendingMenu = { type: 'doc_translate', localPath, fileName, mimeType: imgMsg.mimetype || 'image/jpeg' };
           saveUserState(effectivePhone, st);
 
           await sock.sendMessage(jid, {
@@ -1837,47 +1887,8 @@ async function startWhatsAppBot() {
 
         if (!text) continue;
 
-        // ب. أوامر إدارة المستخدمين للأدمن
-        if (isAdminUser(effectivePhone)) {
-          const addNumMatch = text.match(/^(?:اضف رقم|أضف رقم|اضافة رقم|إضافة رقم)\s+(\+?[\d\s-]+)$/i);
-          if (addNumMatch) {
-            const newPhone = addNumMatch[1].replace(/\D/g, '');
-            if (newPhone.length >= 8) {
-              if (!allowedUsers.includes(newPhone)) {
-                allowedUsers.push(newPhone);
-                writeJson(ALLOWED_FILE, allowedUsers);
-              }
-              await sock.sendMessage(jid, {
-                text: `✅ *تم تفعيل البوت للرقم:* \`${newPhone}\`\nيكدر هسه يراسل البوت ويرفع كوكيزه الخاص ويستخدم كل الميزات بشكل مستقل.`
-              });
-            }
-            continue;
-          }
-
-          const delNumMatch = text.match(/^(?:حذف رقم|ازالة رقم|إزالة رقم|الغاء رقم)\s+(\+?[\d\s-]+)$/i);
-          if (delNumMatch) {
-            const remPhone = delNumMatch[1].replace(/\D/g, '');
-            if (remPhone === ADMIN_PHONE) {
-              await sock.sendMessage(jid, { text: '⚠️ لا يمكن حذف رقم الأدمن الرئيسي.' });
-              continue;
-            }
-            allowedUsers = allowedUsers.filter((p) => p !== remPhone);
-            writeJson(ALLOWED_FILE, allowedUsers);
-            await sock.sendMessage(jid, { text: `🗑️ تم إيقاف صلاحية الرقم: \`${remPhone}\`` });
-            continue;
-          }
-
-          if (/^(الارقام|الأرقام|المستخدمين)$/i.test(text)) {
-            const list = allowedUsers.map((p, i) => `${i + 1}. \`${p}\``).join('\n');
-            await sock.sendMessage(jid, {
-              text: `👥 *الأرقام المسموح لها (${allowedUsers.length}):*\n\n${list}\n\n💡 للإضافة: *اضف رقم 96477...*\n💡 للحذف: *حذف رقم 96477...*`
-            });
-            continue;
-          }
-        }
-
-        // ج. العودة للقائمة الرئيسية
-        if (/^(0|رجوع|خروج|القائمة|القائمه|الرئيسية|الرئيسيه|ابدأ|ابدا|start|menu)$/i.test(text)) {
+        // ب. الرقم 0 للخروج الفوري للقائمة الرئيسية في أي وقت
+        if (/^0$/.test(text)) {
           st.chatMode = false;
           st.pendingMenu = { type: 'main_menu' };
           saveUserState(effectivePhone, st);
@@ -1885,67 +1896,7 @@ async function startWhatsAppBot() {
           continue;
         }
 
-        // د. معالجة أي رابط أولاً (سحب ملفات 2GB أو خيارات فيديو)
-        const urlMatch = text.match(/(https?:\/\/[^\s]+)/i);
-        if (urlMatch) {
-          const cleanUrl = urlMatch[1].replace(/[)>\]"']+$/, '');
-          const surroundingText = text.replace(urlMatch[1], ' ').trim();
-          const options = parseModifiers(surroundingText);
-
-          const downloadedAsFile = await tryAnalyzeAndDownloadAnyFile(sock, jid, cleanUrl);
-          if (downloadedAsFile) continue;
-
-          if (options.hasExplicitQuality || options.section || options.splitMode === 'split' || options.splitMode === 'full') {
-            await processMediaDownloadWhatsApp(sock, jid, effectivePhone, {
-              url: cleanUrl,
-              quality: options.quality,
-              splitMode: options.splitMode,
-              section: options.section,
-              sectionLabel: options.sectionLabel
-            });
-            continue;
-          }
-
-          await sock.sendMessage(jid, { text: '🔎 جاي أفحص الرابط وأجهزلك خياراته...' });
-          let linkTitle = '';
-          let linkDur = 0;
-          try {
-            const infoRaw = await runYtDlp([cleanUrl, '--dump-json', '--skip-download'], {
-              phone: effectivePhone,
-              cookieType: /youtube\.com|youtu\.be/i.test(cleanUrl) ? 'yt' : (/tiktok\.com/i.test(cleanUrl) ? 'tt' : 'none'),
-              extraArgs: ['--impersonate', 'chrome'],
-              timeoutMs: 20000
-            });
-            const info = JSON.parse(infoRaw.trim().split('\n')[0]);
-            linkTitle = info.title || '';
-            linkDur = info.duration || 0;
-          } catch (_) {}
-
-          st.pendingMenu = {
-            type: 'video_options',
-            url: cleanUrl,
-            title: linkTitle || cleanUrl,
-            duration: linkDur
-          };
-          saveUserState(effectivePhone, st);
-
-          const durNote = linkDur ? `\n⏱ المدة: ${formatDuration(linkDur)}` : '';
-          await sock.sendMessage(jid, {
-            text:
-              `⚙️ *خيارات التحميل:*\n` +
-              `🎬 ${linkTitle || cleanUrl}${durNote}\n\n` +
-              `👇 رد برقم الخيار المطلوب:\n` +
-              `*1* ⬅️ تحميل مباشر (480p)\n` +
-              `*2* ⬅️ جودة عالية (720p HD)\n` +
-              `*3* ⬅️ أعلى جودة (1080p Full HD)\n` +
-              `*4* ⬅️ صوت فقط (MP3)\n` +
-              `*5* ⬅️ تقسيم إلى أجزاء (كل جزء نص ساعة)\n` +
-              `*0* ⬅️ إلغاء ورجوع`
-          });
-          continue;
-        }
-
-        // هـ. معالجة الردود الرقمية التفاعلية للقوائم النشطة
+        // ج. معالجة الردود الرقمية التفاعلية للقوائم النشطة (1-9)
         if (/^\d{1,2}$/.test(text) && st.pendingMenu) {
           const choice = parseInt(text, 10);
           const menu = st.pendingMenu;
@@ -1990,7 +1941,7 @@ async function startWhatsAppBot() {
               st.pendingMenu = null;
               saveUserState(effectivePhone, st);
               await sock.sendMessage(jid, {
-                text: '💬 *دخلت وضع دردشة جمناي (Gemini Pro)!*\nاسألني أي سؤال دراسي أو برمجي أو عام، وللخروج اكتب *0*.'
+                text: '💬 *دخلت وضع دردشة جمناي (Gemini Pro)!*\nاسألني أي سؤال دراسي أو برمجي أو عام، وللخروج اكتب *0* أو *القائمة*.'
               });
               continue;
             }
@@ -2131,130 +2082,315 @@ async function startWhatsAppBot() {
           }
         }
 
-        // و. وضع دردشة جمناي المستمرة
-        if (st.chatMode) {
-          const aiReply = await askGemini(
-            `أنت مساعد ذكي ودود تتحدث باللهجة العراقية المهذبة والواضحة (أو بالإنجليزية إذا طلب المستخدم شرحاً دراسياً أو كوداً برمجياً). أجب بدقة:\n${text}`,
-            { model: 'gemini-2.5-pro', timeoutMs: 35000 }
-          );
-          await sock.sendMessage(jid, { text: `${aiReply || '❌ صار خلل بسيط بالاتصال.'}\n\n_(للخروج من الدردشة اكتب 0)_` });
-          continue;
-        }
+        // د. معالجة أي رابط مباشرة (سحب ملفات 2GB أو خيارات فيديو)
+        const urlMatch = text.match(/(https?:\/\/[^\s]+)/i);
+        if (urlMatch) {
+          const cleanUrl = urlMatch[1].replace(/[)>\]"']+$/, '');
+          const surroundingText = text.replace(urlMatch[1], ' ').trim();
+          const options = parseModifiers(surroundingText);
 
-        // ز. أوامر نصية سريعة
-        if (/^(ريلز|شورتس|كلبلي)$/i.test(text)) {
-          st.pendingMenu = { type: 'reels_platform' };
+          const downloadedAsFile = await tryAnalyzeAndDownloadAnyFile(sock, jid, cleanUrl);
+          if (downloadedAsFile) continue;
+
+          if (options.hasExplicitQuality || options.section || options.splitMode === 'split' || options.splitMode === 'full') {
+            await processMediaDownloadWhatsApp(sock, jid, effectivePhone, {
+              url: cleanUrl,
+              quality: options.quality,
+              splitMode: options.splitMode,
+              section: options.section,
+              sectionLabel: options.sectionLabel
+            });
+            continue;
+          }
+
+          await sock.sendMessage(jid, { text: '🔎 جاي أفحص الرابط وأجهزلك خياراته...' });
+          let linkTitle = '';
+          let linkDur = 0;
+          try {
+            const infoRaw = await runYtDlp([cleanUrl, '--dump-json', '--skip-download'], {
+              phone: effectivePhone,
+              cookieType: /youtube\.com|youtu\.be/i.test(cleanUrl) ? 'yt' : (/tiktok\.com/i.test(cleanUrl) ? 'tt' : 'none'),
+              extraArgs: ['--impersonate', 'chrome'],
+              timeoutMs: 20000
+            });
+            const info = JSON.parse(infoRaw.trim().split('\n')[0]);
+            linkTitle = info.title || '';
+            linkDur = info.duration || 0;
+          } catch (_) {}
+
+          st.pendingMenu = { type: 'video_options', url: cleanUrl, title: linkTitle || cleanUrl, duration: linkDur };
           saveUserState(effectivePhone, st);
+
+          const durNote = linkDur ? `\n⏱ المدة: ${formatDuration(linkDur)}` : '';
           await sock.sendMessage(jid, {
-            text: `🎬 اختار المنصة:\n*1* ⬅️ يوتيوب Shorts\n*2* ⬅️ تيك توك For You`
+            text:
+              `⚙️ *خيارات التحميل:*\n` +
+              `🎬 ${linkTitle || cleanUrl}${durNote}\n\n` +
+              `👇 رد برقم الخيار المطلوب:\n` +
+              `*1* ⬅️ تحميل مباشر (480p)\n` +
+              `*2* ⬅️ جودة عالية (720p HD)\n` +
+              `*3* ⬅️ أعلى جودة (1080p Full HD)\n` +
+              `*4* ⬅️ صوت فقط (MP3)\n` +
+              `*5* ⬅️ تقسيم إلى أجزاء (كل جزء نص ساعة)\n` +
+              `*0* ⬅️ إلغاء ورجوع`
           });
           continue;
         }
 
-        if (/^(فحص القنوات|تحديث القنوات)$/i.test(text)) {
-          await sock.sendMessage(jid, { text: '🔎 جاي أفحص قنواتك...' });
-          await checkAllUsersSubscriptions(sock, effectivePhone);
-          continue;
-        }
+        // =========================================================================
+        // هـ. 🧠 تمرير كل رسالة نصية عبر Gemini أولاً لفهم القصد بأي لهجة وخطأ إملائي
+        // =========================================================================
+        const adminFlag = isAdminUser(effectivePhone);
+        const intentObj = await understandUserMessageWithGemini(text, {
+          isAdmin: adminFlag,
+          hasPendingMenu: Boolean(st.pendingMenu),
+          chatMode: Boolean(st.chatMode)
+        });
 
-        const unsubMatch = text.match(/^(?:الغاء اشتراك|إلغاء اشتراك|حذف قناة)\s+(.+)$/i);
-        if (unsubMatch) {
-          const q = unsubMatch[1].trim();
-          const num = parseInt(q, 10);
-          const subs = st.subscriptions || [];
-          let removed = null;
-          if (!isNaN(num) && subs[num - 1]) {
-            removed = subs.splice(num - 1, 1)[0];
-          } else {
-            const idx = subs.findIndex((s) => s.channelName.toLowerCase().includes(q.toLowerCase()));
-            if (idx !== -1) removed = subs.splice(idx, 1)[0];
+        console.log('[GEMINI_INTENT]', JSON.stringify(intentObj));
+
+        if (intentObj && intentObj.action) {
+          const act = intentObj.action;
+          const target = (intentObj.target || '').trim();
+
+          if (act === 'main_menu') {
+            st.chatMode = false;
+            st.pendingMenu = { type: 'main_menu' };
+            saveUserState(effectivePhone, st);
+            await sock.sendMessage(jid, { text: getMainMenuText(effectivePhone) });
+            continue;
           }
-          if (!removed) {
-            await sock.sendMessage(jid, { text: 'ما لكيت هاي القناة باشتراكاتك.' });
-          } else {
+
+          if (act === 'reels_menu') {
+            if (intentObj.platform === 'yt') return sendNextReelWhatsApp(sock, jid, effectivePhone, 'yt');
+            if (intentObj.platform === 'tt') return sendNextReelWhatsApp(sock, jid, effectivePhone, 'tt');
+            st.pendingMenu = { type: 'reels_platform' };
+            saveUserState(effectivePhone, st);
+            await sock.sendMessage(jid, {
+              text: `🎬 *قسم الريلز والشورتس*\nاختار المنصة:\n*1* ⬅️ يوتيوب Shorts\n*2* ⬅️ تيك توك For You\n*0* ⬅️ رجوع`
+            });
+            continue;
+          }
+
+          if (act === 'recommendations') {
+            await sock.sendMessage(jid, { text: '📺 جاي أجهزلك مقترحات يوتيوب على ذوقك...' });
+            const feedItems = await buildYouTubeRecommendations(effectivePhone);
+            st.searchCache = { results: feedItems, page: 0, query: 'مقترحات', mode: 'feed' };
+            st.pendingMenu = { type: 'search_results' };
+            saveUserState(effectivePhone, st);
+            const listText = feedItems.map((v, i) => `*${i + 1}.* ${v.title}\n   📺 ${v.uploader} | ⏱ ${formatDuration(v.duration)}`).join('\n\n');
+            await sock.sendMessage(jid, {
+              text: `📺 *مقترحات يوتيوب لك:*\n\n${listText}\n\n👇 رد برقم الفيديو (1-${feedItems.length}) لاختيار الدقة، أو *0* للرئيسية:`
+            });
+            continue;
+          }
+
+          if (act === 'subscriptions_list') {
+            const subs = st.subscriptions || [];
+            if (!subs.length) {
+              await sock.sendMessage(jid, {
+                text: '📭 ما عندك قنوات مضافة بعد.\nكولي مثلاً: *اشترك بقناة فلان* وراح أضيفها وأفعل إشعاراتها.'
+              });
+            } else {
+              const list = subs.map((s, i) => `${i + 1}. ${s.channelName}`).join('\n');
+              await sock.sendMessage(jid, {
+                text: `🔔 *قنواتك المشترك بيها (${subs.length}):*\n\n${list}\n\n💡 لفحص الجديد كولي: *فحص القنوات*\n💡 للحذف كولي: *الغاء اشتراك 1*`
+              });
+            }
+            continue;
+          }
+
+          if (act === 'subscriptions_check') {
+            await sock.sendMessage(jid, { text: '🔎 جاي أفحص قنواتك...' });
+            await checkAllUsersSubscriptions(sock, effectivePhone);
+            continue;
+          }
+
+          if (act === 'subscribe_channel' && target) {
+            await sock.sendMessage(jid, { text: `⏳ جاي أدور على قناة "${target}" وأفعّل الاشتراك...` });
+            const items = await fetchYouTubeEntries(`ytsearch5:${target}`, 5, effectivePhone);
+            const matched = items.find((it) => it.uploader.toLowerCase().includes(target.toLowerCase())) || items[0];
+            if (!matched || !matched.channelId) {
+              await sock.sendMessage(jid, { text: `❌ ما كدرت ألكه قناة بهذا الاسم ("${target}").` });
+              continue;
+            }
+            const subs = st.subscriptions || [];
+            if (subs.some((s) => s.channelId === matched.channelId)) {
+              await sock.sendMessage(jid, { text: `✅ إنت مشترك أصلاً بقناة *${matched.uploader}*.` });
+              continue;
+            }
+            const realOk = await subscribeRealYouTubeAccount(effectivePhone, matched.channelId);
+            const rssVids = await fetchChannelRssVideos(matched.channelId);
+            subs.push({ channelId: matched.channelId, channelName: matched.uploader, lastVideoId: rssVids[0]?.id || matched.id, addedAt: Date.now() });
             st.subscriptions = subs;
             saveUserState(effectivePhone, st);
-            await sock.sendMessage(jid, { text: `🗑️ تم إلغاء الاشتراك من قناة: *${removed.channelName}*` });
+            await sock.sendMessage(jid, {
+              text: `🔔 *تم الاشتراك بنجاح!*\n📺 القناة: *${matched.uploader}*\n${realOk ? 'تم الاشتراك بحسابك الحقيقي + إشعارات واتساب.' : 'تم تفعيل إشعارات واتساب.'}`
+            });
+            continue;
           }
-          continue;
+
+          if (act === 'unsubscribe_channel' && target) {
+            const num = parseInt(target, 10);
+            const subs = st.subscriptions || [];
+            let removed = null;
+            if (!isNaN(num) && subs[num - 1]) {
+              removed = subs.splice(num - 1, 1)[0];
+            } else {
+              const idx = subs.findIndex((s) => s.channelName.toLowerCase().includes(target.toLowerCase()));
+              if (idx !== -1) removed = subs.splice(idx, 1)[0];
+            }
+            if (!removed) {
+              await sock.sendMessage(jid, { text: 'ما لكيت هاي القناة باشتراكاتك.' });
+            } else {
+              st.subscriptions = subs;
+              saveUserState(effectivePhone, st);
+              await sock.sendMessage(jid, { text: `🗑️ تم إلغاء الاشتراك من قناة: *${removed.channelName}*` });
+            }
+            continue;
+          }
+
+          if (act === 'chat_mode_on') {
+            st.chatMode = true;
+            st.pendingMenu = null;
+            saveUserState(effectivePhone, st);
+            await sock.sendMessage(jid, {
+              text: '💬 *دخلت وضع دردشة جمناي (Gemini Pro)!*\nاسألني أي سؤال دراسي أو برمجي أو عام، وللخروج اكتب *القائمة* أو *0*.'
+            });
+            continue;
+          }
+
+          if (act === 'pdf_help') {
+            await sock.sendMessage(jid, {
+              text:
+                `📄 *ترجمة الملازم والصور إلى PDF:*\n` +
+                `مجرد ارفع أو حوّل أي ملزمة PDF أو صورة صفحة محاضرة هنا بالمحادثة، وراح تطلعلك خيارات:\n` +
+                `1️⃣ ترجمة مباشرة (عربي أو إنكليزي)\n` +
+                `2️⃣ ترجمة مختلطة (النص الأصلي وتحته ترجمته)\n` +
+                `3️⃣ ملخص مترجم بملف PDF مرتب.`
+            });
+            continue;
+          }
+
+          if (act === 'cookies_help') {
+            await sock.sendMessage(jid, {
+              text:
+                `🍪 *طريقة رفع كوكيزك الخاص:*\n\n` +
+                `1. استخرج ملف الكوكيز من متصفحك بصيغة *Netscape (cookies.txt)*.\n` +
+                `2. أرسل الملف كمستند هنا بالمحادثة واكتب معاه بالوصف:\n` +
+                `   • *كوكيز يوتيوب*\n` +
+                `   • *كوكيز تيك توك*`
+            });
+            continue;
+          }
+
+          if (act === 'bot_status') {
+            const hasYt = Boolean(getUserYtCookiesPath(effectivePhone));
+            const hasTt = Boolean(getUserTtCookiesPath(effectivePhone));
+            await sock.sendMessage(jid, {
+              text:
+                `🟢 *حالة البوت وحسابك الشخصي:*\n` +
+                `📱 رقمك: \`${effectivePhone}\`\n` +
+                `📦 حد الملفات: 2000 MB (2 GB) كامل بدون تقسيم ✅\n` +
+                `🍪 كوكيز يوتيوب: ${hasYt ? 'مفعّل ✅' : 'غير مرفوع ❌'}\n` +
+                `🎵 كوكيز تيك توك: ${hasTt ? 'مفعّل ✅' : 'غير مرفوع ❌'}\n` +
+                `🔔 اشتراكاتك: ${(st.subscriptions || []).length} قناة\n` +
+                `🧠 ذكاء جمناي: مفعّل ✅`
+            });
+            continue;
+          }
+
+          if (adminFlag && act === 'admin_add_phone' && target) {
+            const newPhone = target.replace(/\D/g, '');
+            if (newPhone.length >= 8) {
+              if (!allowedUsers.includes(newPhone)) {
+                allowedUsers.push(newPhone);
+                writeJson(ALLOWED_FILE, allowedUsers);
+              }
+              await sock.sendMessage(jid, {
+                text: `✅ *تم تفعيل البوت للرقم:* \`${newPhone}\`\nيكدر هسه يراسل البوت ويرفع كوكيزه الخاص ويستخدم كل الميزات.`
+              });
+            }
+            continue;
+          }
+
+          if (adminFlag && act === 'admin_del_phone' && target) {
+            const remPhone = target.replace(/\D/g, '');
+            if (remPhone === ADMIN_PHONE || remPhone === botOwnPhone) {
+              await sock.sendMessage(jid, { text: '⚠️ لا يمكن حذف رقم الأدمن الرئيسي.' });
+              continue;
+            }
+            allowedUsers = allowedUsers.filter((p) => p !== remPhone);
+            writeJson(ALLOWED_FILE, allowedUsers);
+            await sock.sendMessage(jid, { text: `🗑️ تم إيقاف صلاحية الرقم: \`${remPhone}\`` });
+            continue;
+          }
+
+          if (adminFlag && act === 'admin_list_phones') {
+            const list = allowedUsers.map((p, i) => `${i + 1}. \`${p}\``).join('\n');
+            await sock.sendMessage(jid, {
+              text: `👥 *الأرقام المسموح لها (${allowedUsers.length}):*\n\n${list}`
+            });
+            continue;
+          }
+
+          if (act === 'chat_reply') {
+            const finalReply = intentObj.reply || await askGemini(
+              `أجب المستخدم باللهجة العراقية الواضحة والمهذبة (أو بالإنجليزية إذا طلب شرحاً دراسياً أو كوداً برمجياً):\n${text}`,
+              { model: 'gemini-2.5-pro', timeoutMs: 30000 }
+            );
+            await sock.sendMessage(jid, { text: finalReply || 'هلا بيك! اكتب *قائمه* حتى أطلعلك كل الخدمات.' });
+            continue;
+          }
+
+          if (act === 'search_youtube') {
+            const searchQuery = target || text;
+            await sock.sendMessage(jid, { text: `🔍 جاي أدور بيوتيوب على: "${searchQuery}"...` });
+            const { items, correctionNote } = await smartYouTubeSearch(searchQuery, 8, effectivePhone);
+            if (!items.length) {
+              await sock.sendMessage(jid, { text: `❌ ما لكيت نتائج لـ "${searchQuery}".` });
+              continue;
+            }
+
+            st.searchCache = { results: items, page: 0, query: searchQuery, mode: 'search' };
+            st.pendingMenu = { type: 'search_results' };
+            saveUserState(effectivePhone, st);
+
+            const cardsText = items
+              .map((v, i) => `*${i + 1}.* ${v.title}\n   📺 ${v.uploader} | ⏱ ${formatDuration(v.duration)} | 📅 ${formatUploadDateExact(v)}`)
+              .join('\n\n');
+
+            await sock.sendMessage(jid, {
+              text:
+                `${correctionNote ? correctionNote + '\n\n' : ''}` +
+                `🔎 *نتائج البحث (${items.length}):*\n\n${cardsText}\n\n` +
+                `👇 رد برقم الفيديو (1-${items.length}) لاختيار الدقة، أو *0* للرئيسية:`
+            });
+            continue;
+          }
         }
 
-        const explicitSubMatch = text.match(/^(?:اريد\s+)?(?:اشترك|اشتراك|تابع)\s+(?:بـ\s*|بقناة\s+|بقناه\s+|في\s+قناة\s+|في\s+)?(.+)$/i);
-        if (explicitSubMatch) {
-          const target = explicitSubMatch[1].trim();
-          await sock.sendMessage(jid, { text: `⏳ جاي أدور على قناة "${target}" وأفعّل الاشتراك...` });
-          const items = await fetchYouTubeEntries(`ytsearch5:${target}`, 5, effectivePhone);
-          const matched = items.find((it) => it.uploader.toLowerCase().includes(target.toLowerCase())) || items[0];
-          if (!matched || !matched.channelId) {
-            await sock.sendMessage(jid, { text: `❌ ما كدرت ألكه قناة بهذا الاسم ("${target}").` });
-            continue;
-          }
-          const subs = st.subscriptions || [];
-          if (subs.some((s) => s.channelId === matched.channelId)) {
-            await sock.sendMessage(jid, { text: `✅ إنت مشترك أصلاً بقناة *${matched.uploader}*.` });
-            continue;
-          }
-          const realOk = await subscribeRealYouTubeAccount(effectivePhone, matched.channelId);
-          const rssVids = await fetchChannelRssVideos(matched.channelId);
-          subs.push({ channelId: matched.channelId, channelName: menu.uploader, lastVideoId: rssVids[0]?.id || matched.id, addedAt: Date.now() });
-          st.subscriptions = subs;
+        // خطة احتياطية في حال تعطل Gemini API مؤقتاً
+        if (/^(قائمة|قائمه|القائمة|القائمه|رجوع|خروج|ابدأ|ابدا|start|menu)$/i.test(text)) {
+          st.chatMode = false;
+          st.pendingMenu = { type: 'main_menu' };
           saveUserState(effectivePhone, st);
-          await sock.sendMessage(jid, {
-            text: `🔔 *تم الاشتراك بنجاح!*\n📺 القناة: *${matched.uploader}*\n${realOk ? 'تم الاشتراك بحسابك الحقيقي + إشعارات واتساب.' : 'تم تفعيل إشعارات واتساب.'}`
-          });
+          await sock.sendMessage(jid, { text: getMainMenuText(effectivePhone) });
           continue;
         }
 
-        const isExplicitAi = /^(?:ذكاء|سؤال|اسأل|ai)\s+/i.test(text);
-        if (isExplicitAi) {
-          const q = text.replace(/^(?:ذكاء|سؤال|اسأل|ai)\s+/i, '').trim();
-          const aiReply = await askGemini(
-            `أجب المستخدم باللهجة العراقية الواضحة والعملية (أو بالإنجليزية للكود والدراسة):\n${q}`,
-            { model: 'gemini-2.5-pro', timeoutMs: 30000 }
-          );
-          await sock.sendMessage(jid, { text: aiReply || '❌ ما كدرت أتصل بالذكاء الاصطناعي هسه.' });
-          continue;
-        }
-
-        let searchQuery = text.replace(/^(?:بحث|يوتيوب|دورلي|ابحث)\s+/i, '').trim();
-        if (!/^(?:بحث|يوتيوب|دورلي|ابحث)\s+/i.test(text) && process.env.GEMINI_API_KEY) {
-          const routerRaw = await askGemini(
-            `حلل رسالة المستخدم التالية وأرجع JSON فقط:\n` +
-            `{"intent":"chat"|"search","reply":string,"clean_target":string}\n` +
-            `- "chat": تحية، سؤال دراسي، برمجة، ترجمة، أو محادثة عادية (اكتب رداً ذكياً باللهجة العراقية في reply).\n` +
-            `- "search": بحث عن أغنية، حلقة، فيلم، أو مقطع يوتيوب للمشاهدة.\n` +
-            `الرسالة: "${text}"`,
-            { model: 'gemini-2.5-flash', jsonMode: true, timeoutMs: 12000 }
-          );
-          if (routerRaw) {
-            try {
-              const dec = JSON.parse(routerRaw);
-              if (dec.intent === 'chat' && dec.reply) {
-                await sock.sendMessage(jid, { text: dec.reply });
-                continue;
-              }
-              if (dec.intent === 'search' && dec.clean_target) {
-                searchQuery = dec.clean_target;
-              }
-            } catch (_) {}
-          }
-        }
-
-        await sock.sendMessage(jid, { text: `🔍 جاي أدور بيوتيوب على: "${searchQuery}"...` });
-        const { items, correctionNote } = await smartYouTubeSearch(searchQuery, 8, effectivePhone);
+        await sock.sendMessage(jid, { text: `🔍 جاي أدور بيوتيوب على: "${text}"...` });
+        const { items, correctionNote } = await smartYouTubeSearch(text, 8, effectivePhone);
         if (!items.length) {
-          await sock.sendMessage(jid, { text: `❌ ما لكيت نتائج لـ "${searchQuery}".` });
+          await sock.sendMessage(jid, { text: `❌ ما لكيت نتائج لـ "${text}".` });
           continue;
         }
-
-        st.searchCache = { results: items, page: 0, query: searchQuery, mode: 'search' };
+        st.searchCache = { results: items, page: 0, query: text, mode: 'search' };
         st.pendingMenu = { type: 'search_results' };
         saveUserState(effectivePhone, st);
-
         const cardsText = items
           .map((v, i) => `*${i + 1}.* ${v.title}\n   📺 ${v.uploader} | ⏱ ${formatDuration(v.duration)} | 📅 ${formatUploadDateExact(v)}`)
           .join('\n\n');
-
         await sock.sendMessage(jid, {
           text:
             `${correctionNote ? correctionNote + '\n\n' : ''}` +
