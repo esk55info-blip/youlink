@@ -7,7 +7,7 @@
 .tiktok.com	TRUE	/	TRUE	1796574112	s_v_web_id	verify_mxam4quy_0vt3SsFM_pljI_4CzM_9wvf_NqpABhVPrY5R
 .tiktok.com	TRUE	/	FALSE	1828023335	odin_tt	9fb529b29bb611bd5bb777bc0e490923a320a4e9df1248d3ae173d1c2b44ebef3f3444e0e94f310933b78903c6d4f4be154dca163c0a4426c540ea47f31bed96306b15d38b7e184c349aea3334492a38
 .tiktok.com	TRUE	/	TRUE	1796574112	tt_csrf_token	s6hDBGPW-f52bnKpNA2tuBAfbuLphv4IgGZo
-.tiktok.com	TRUE	/	TRUE	1812040294	tt_chain_token	c0iwT+TjH7swBC+JY7jjww==
+.tiktok.com	TRUE	/	TRUE	1812040323	tt_chain_token	c0iwT+TjH7swBC+JY7jjww==
 .www.tiktok.com	TRUE	/	TRUE	1796919243	perf_feed_cache	{%22expireTimestamp%22:1797091200000%2C%22itemIds%22:[%227715524136247872790%22%2C%227685102499669331231%22]}
 .www.tiktok.com	TRUE	/	TRUE	1822407251	tiktok_webapp_theme	light
 .www.tiktok.com	TRUE	/	TRUE	1822407251	tiktok_webapp_theme_source	light
