@@ -122,7 +122,12 @@
     "query": "مصطفى كيم اوفر اخر فيديو",
     "mode": "search"
   },
-  "pendingMenu": null,
+  "pendingMenu": {
+    "type": "doc_translate",
+    "localPath": "/tmp/wa_src_1796487997805_ckomah.txt",
+    "fileName": "ckomah.txt",
+    "mimeType": "text/plain"
+  },
   "reelsQueue": {
     "yt": [],
     "tt": []
