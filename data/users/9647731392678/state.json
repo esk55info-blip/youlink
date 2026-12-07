@@ -134,7 +134,7 @@
     "mode": "search"
   },
   "pendingMenu": {
-    "type": "search_results"
+    "type": "main_menu"
   },
   "reelsQueue": {
     "yt": [],
@@ -316,5 +316,39 @@
         "duration": 0
       }
     ]
-  }
+  },
+  "chatHistory": [
+    {
+      "role": "user",
+      "text": "هلا جمناي"
+    },
+    {
+      "role": "user",
+      "text": "احتاج يوتيوب"
+    },
+    {
+      "role": "user",
+      "text": "اريد ابحث بيويوب"
+    },
+    {
+      "role": "user",
+      "text": "شلونك"
+    },
+    {
+      "role": "user",
+      "text": "ليش متسولف وياي جمناي"
+    },
+    {
+      "role": "user",
+      "text": "تسمعني"
+    },
+    {
+      "role": "user",
+      "text": "نجب"
+    },
+    {
+      "role": "user",
+      "text": "اريد الاعدادات"
+    }
+  ]
 }
