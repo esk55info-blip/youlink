@@ -133,12 +133,7 @@
     "query": "جمناي",
     "mode": "search"
   },
-  "pendingMenu": {
-    "type": "doc_translate",
-    "localPath": "/tmp/wa_src_1796631884751_مقابلة مع السيد العميد.pdf",
-    "fileName": "مقابلة مع السيد العميد.pdf",
-    "mimeType": "application/pdf"
-  },
+  "pendingMenu": null,
   "reelsQueue": {
     "yt": [],
     "tt": [
@@ -352,6 +347,10 @@
     {
       "role": "user",
       "text": "اريد الاعدادات"
+    },
+    {
+      "role": "user",
+      "text": "نعم اقل من 20 مكيا"
     }
   ]
 }
