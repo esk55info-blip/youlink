@@ -134,7 +134,10 @@
     "mode": "search"
   },
   "pendingMenu": {
-    "type": "main_menu"
+    "type": "doc_translate",
+    "localPath": "/tmp/wa_src_1796631884751_مقابلة مع السيد العميد.pdf",
+    "fileName": "مقابلة مع السيد العميد.pdf",
+    "mimeType": "application/pdf"
   },
   "reelsQueue": {
     "yt": [],
