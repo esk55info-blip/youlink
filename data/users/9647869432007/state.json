@@ -127,7 +127,12 @@
     "query": "مصطفى كيم اوفر",
     "mode": "search"
   },
-  "pendingMenu": null,
+  "pendingMenu": {
+    "type": "doc_translate",
+    "localPath": "/tmp/wa_src_1796744053812_IMG_20261208_085047_470.jpg",
+    "fileName": "IMG_20261208_085047_470.jpg",
+    "mimeType": "application/octet-stream"
+  },
   "reelsQueue": {
     "yt": [],
     "tt": [
